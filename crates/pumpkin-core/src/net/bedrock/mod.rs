@@ -1,3 +1,4 @@
+#[cfg(not(target_vendor = "wii"))]
 pub mod nethernet;
 pub mod play;
 pub(crate) mod recipe;
@@ -72,7 +73,12 @@ pub mod level_chunk;
 pub mod login;
 pub mod versions;
 use self::level_chunk::CLevelChunk;
+#[cfg(not(target_vendor = "wii"))]
 use self::nethernet::NetherNetSession;
+
+// NetherNet splits frames into 10,000-byte fragments with a one-byte count.
+const MAX_FRAGMENT_SIZE: usize = 10_000;
+pub(crate) const MAX_FRAME_SIZE: usize = MAX_FRAGMENT_SIZE * (u8::MAX as usize + 1);
 use crate::{
     entity::player::Player,
     net::{
@@ -195,6 +201,7 @@ pub struct BedrockClient {
     pub(crate) temporary_list_entries: TemporaryListEntries,
     /// Serializes sub-client admission (`can_complete_login` + `add_player`) on this connection.
     sub_client_login_lock: Mutex<()>,
+    #[cfg(not(target_vendor = "wii"))]
     session: Arc<NetherNetSession>,
     /// The client's IP address.
     pub address: SocketAddr,
@@ -259,6 +266,7 @@ pub struct BedrockClient {
 }
 
 impl BedrockClient {
+    #[cfg(not(target_vendor = "wii"))]
     #[must_use]
     pub fn new(
         id: u64,
@@ -347,6 +355,7 @@ impl BedrockClient {
             pending_actor_removals: std::sync::Mutex::default(),
             temporary_list_entries: std::sync::Mutex::default(),
             sub_client_login_lock: Mutex::new(()),
+            #[cfg(not(target_vendor = "wii"))]
             session: self.session.clone(),
             player: ArcSwap::new(Arc::new(None)),
             address: self.address,
@@ -518,9 +527,11 @@ impl BedrockClient {
             );
             return true;
         }
+        #[cfg(not(target_vendor = "wii"))]
         let Some(data) = wire_buf.strip_prefix(&[BEDROCK_GAME_PACKET]) else {
             return true;
         };
+        #[cfg(not(target_vendor = "wii"))]
         if let Err(error) = self.session.send(Bytes::copy_from_slice(data)).await {
             warn!(
                 "Failed to send NetherNet packet to {}: {error}",
@@ -570,6 +581,9 @@ impl BedrockClient {
     }
 
     pub fn nethernet_public_key(&self) -> Option<&pumpkin_auth::p384::PublicKey> {
+        #[cfg(target_vendor = "wii")]
+        return None;
+        #[cfg(not(target_vendor = "wii"))]
         self.session.client_public_key()
     }
 
@@ -661,6 +675,7 @@ impl BedrockClient {
 
     async fn finish_disconnect(&self, packet: CDisconnect) {
         self.send_packet(&packet).await;
+        #[cfg(not(target_vendor = "wii"))]
         let _ = self
             .session
             .flush_reliable(std::time::Duration::from_secs(1))
@@ -1328,6 +1343,7 @@ impl BedrockClient {
         if already_cancelled {
             return;
         }
+        #[cfg(not(target_vendor = "wii"))]
         self.session.close().await;
         self.be_clients.lock().await.remove(&self.address);
     }
@@ -1338,7 +1354,12 @@ impl BedrockClient {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.close_token.is_cancelled() || self.session.is_closed()
+        #[cfg(target_vendor = "wii")]
+        return true;
+        #[cfg(not(target_vendor = "wii"))]
+        {
+            self.close_token.is_cancelled() || self.session.is_closed()
+        }
     }
 
     pub fn enqueue_spawn_packet(&self, entity: &dyn crate::entity::EntityBase) {

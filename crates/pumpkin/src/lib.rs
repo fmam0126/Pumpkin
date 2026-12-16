@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// The Wii launcher supplies an SD-backed configuration and a libogc console.
+#[cfg(target_vendor = "wii")]
+pub mod dedicated_server;
+
 /// Selects the server startup path.
 #[derive(Debug, Eq, PartialEq)]
 pub enum StartupCommand {

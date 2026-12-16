@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+exclude = ["target/ogc-rs"]
+
+[package]
+name = "pumpkin-wii"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ogc-rs = { path = "target/ogc-rs", default-features = false, features = ["ffi"] }
+pumpkin = { path = "../crates/pumpkin" }
+pumpkin-config = { path = "../crates/pumpkin-config" }
+pumpkin-core = { path = "../crates/pumpkin-core" }
+rayon = "1.12"
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "net"] }
+toml = { version = "1.2", default-features = false, features = ["display", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+codegen-units = 16
+lto = "off"
+strip = "none"

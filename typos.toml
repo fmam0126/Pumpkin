@@ -14,6 +14,8 @@ replaceables = "replaceables"
 convertable = "convertable"
 
 [default.extend-identifiers]
+# libogc's low-memory exception buffer
+__ppc_excpt_buf = "__ppc_excpt_buf"
 # Vanilla method names
 areMergable = "areMergable"
 isMergable = "isMergable"

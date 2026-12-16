@@ -28,7 +28,8 @@ members = [
     "tools/pumpkin-headless-client-bot",
 ]
 
-# [workspace.lints.rust]
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("wii"))'] }
 # missing_docs = "warn"
 
 [workspace.lints.cargo]

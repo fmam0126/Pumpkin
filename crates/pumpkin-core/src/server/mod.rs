@@ -8,6 +8,7 @@ use crate::entity::NBTStorage;
 use crate::entity::player::CustomScoreboard;
 use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
+#[cfg(not(target_vendor = "wii"))]
 use crate::net::authentication::fetch_mojang_public_keys;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
@@ -29,6 +30,7 @@ use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig}
 use pumpkin_data::dimension::Dimension;
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
+#[cfg(not(target_vendor = "wii"))]
 use pumpkin_world::generation::generator::GeneratorInit;
 use pumpkin_world::level::Level;
 use pumpkin_world::world::WorldPortalExt;
@@ -237,12 +239,18 @@ impl Server {
                     world_path.display(),
                     basic_config.seed.0 as i64
                 );
-                let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
-                    basic_config.seed,
-                    Dimension::OVERWORLD,
-                );
-                let mut default_data =
-                    LevelData::from_world_generator(basic_config.seed, &overworld_gen);
+                // Noise generation can exceed the Wii heap before the first
+                // chunk reaches a player. Existing saves keep their generator.
+                #[cfg(target_vendor = "wii")]
+                let mut default_data = LevelData::default_with_preset(basic_config.seed, "flat");
+                #[cfg(not(target_vendor = "wii"))]
+                let mut default_data = {
+                    let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
+                        basic_config.seed,
+                        Dimension::OVERWORLD,
+                    );
+                    LevelData::from_world_generator(basic_config.seed, &overworld_gen)
+                };
                 if basic_config.hardcore {
                     default_data.difficulty = Difficulty::Hard;
                     default_data.difficulty_locked = true;
@@ -415,12 +423,15 @@ impl Server {
         let server = Arc::new(server);
 
         // Fetch / generate keys in background tasks to avoid blocking startup
+        #[cfg(not(target_vendor = "wii"))]
         let server_clone = server.clone();
+        #[cfg(not(target_vendor = "wii"))]
         server.spawn_task(async move {
             let key_store = Arc::new(KeyStore::new());
             let _ = server_clone.key_store.set(key_store);
         });
 
+        #[cfg(not(target_vendor = "wii"))]
         if server.basic_config.allow_chat_reports {
             let server_clone = server.clone();
             server.spawn_task(async move {
@@ -440,6 +451,7 @@ impl Server {
             });
         }
 
+        #[cfg(not(target_vendor = "wii"))]
         if server.advanced_config.networking.bedrock.online_mode
             && server
                 .advanced_config

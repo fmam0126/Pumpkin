@@ -10,7 +10,6 @@ mod state;
 pub use endpoint::NetherNetListener;
 pub use ice_socket::IceSocket;
 pub use identity::load_or_create_identity_key;
-pub(crate) use session::MAX_FRAME_SIZE;
 pub use session::NetherNetSession;
 
 #[cfg(test)]

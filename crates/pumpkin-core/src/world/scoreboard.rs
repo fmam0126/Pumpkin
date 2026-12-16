@@ -21,7 +21,7 @@ use tracing::warn;
 use super::World;
 use crate::{
     entity::player::Player,
-    net::bedrock::{BedrockClient, nethernet::MAX_FRAME_SIZE},
+    net::bedrock::{BedrockClient, MAX_FRAME_SIZE},
 };
 
 #[cfg(test)]

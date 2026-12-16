@@ -19,8 +19,12 @@ rsa.workspace = true
 sha2.workspace = true
 crypto-bigint.workspace = true
 
+[target.'cfg(not(target_vendor = "wii"))'.dependencies]
 reqwest.workspace = true
 rustls.workspace = true
+
+[target.'cfg(target_vendor = "wii")'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 webpki-root-certs.workspace = true

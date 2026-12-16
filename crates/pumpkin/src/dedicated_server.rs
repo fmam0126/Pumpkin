@@ -1,16 +1,18 @@
-use std::{
-    process::exit,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+#[cfg(not(target_vendor = "wii"))]
+use std::{process::exit, sync::atomic::Ordering};
+use std::{sync::Arc, time::Instant};
 
+#[cfg(not(target_vendor = "wii"))]
 use pumpkin::DedicatedServerOptions;
-use pumpkin_config::{LoadConfiguration, PumpkinConfig};
-use pumpkin_core::{
-    PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
-};
+#[cfg(not(target_vendor = "wii"))]
+use pumpkin_config::LoadConfiguration;
+use pumpkin_config::PumpkinConfig;
+#[cfg(not(target_vendor = "wii"))]
+use pumpkin_core::SERVER_EXIT_CODE;
+use pumpkin_core::{PumpkinServer, data::VanillaData, plugin::loader::PluginLoader};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
+#[cfg(not(target_vendor = "wii"))]
 use pumpkin_wasm_host::WasmPluginLoader;
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use tracing::{debug, info, warn};
@@ -18,21 +20,29 @@ use tracing::{debug, info, warn};
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[allow(clippy::too_many_lines)]
-pub async fn run(options: DedicatedServerOptions) {
+pub async fn run(
+    #[cfg(not(target_vendor = "wii"))] options: DedicatedServerOptions,
+    #[cfg(target_vendor = "wii")] config: PumpkinConfig,
+) {
     let time = Instant::now();
 
+    #[cfg(not(target_vendor = "wii"))]
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
+    #[cfg(not(target_vendor = "wii"))]
     let config = PumpkinConfig::load(&exec_dir);
 
+    #[cfg(not(target_vendor = "wii"))]
     if options.init_settings {
         exit(0);
     }
 
     let vanilla_data = VanillaData::load();
 
+    #[cfg(not(target_vendor = "wii"))]
     pumpkin_core::init_logger(&config.advanced);
 
+    #[cfg(not(target_vendor = "wii"))]
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {
             pumpkin_config::chunk::ChunkConfig::Anvil(cfg) => cfg.clone(),
@@ -113,13 +123,18 @@ pub async fn run(options: DedicatedServerOptions) {
     }
     print_support_links_and_warning();
 
-    let wasm_loader = Arc::new(WasmPluginLoader::new(
-        config.advanced.plugins.verify_signatures,
-    ));
-    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
-    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+    #[cfg(not(target_vendor = "wii"))]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = {
+        let wasm_loader = Arc::new(WasmPluginLoader::new(
+            config.advanced.plugins.verify_signatures,
+        ));
+        let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
+        vec![wasm_loader, native_wit_loader]
+    };
+    #[cfg(target_vendor = "wii")]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = Vec::new();
 
-    let pumpkin_server = PumpkinServer::new(
+    let pumpkin_server = match PumpkinServer::new(
         config.basic,
         config.advanced,
         config.telemetry,
@@ -128,11 +143,20 @@ pub async fn run(options: DedicatedServerOptions) {
         true,
     )
     .await
-    .unwrap_or_else(|error| {
-        tracing::error!("{error}");
-        exit(1);
-    });
+    {
+        Ok(server) => server,
+        Err(error) => {
+            tracing::error!("{error}");
+            #[cfg(not(target_vendor = "wii"))]
+            exit(1);
+            #[cfg(target_vendor = "wii")]
+            return;
+        }
+    };
+    #[cfg(not(target_vendor = "wii"))]
     let plugin_wait_time = pumpkin_server.init_plugins().await;
+    #[cfg(target_vendor = "wii")]
+    let plugin_wait_time = std::time::Duration::ZERO;
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
@@ -190,6 +214,8 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
 
+    // On Wii the boot thread unmounts the SD card after the runtime exits.
+    #[cfg(not(target_vendor = "wii"))]
     exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
 }
 

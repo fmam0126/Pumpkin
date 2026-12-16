@@ -7,6 +7,7 @@
 /// with Mozilla root certificates from `webpki-root-certs`.
 pub fn client_builder() -> reqwest::ClientBuilder {
     // reqwest uses `rustls-no-provider`, so install AWS-LC before creating clients.
+    #[cfg(not(target_vendor = "wii"))]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = reqwest::Client::builder();
     #[cfg(target_os = "android")]
