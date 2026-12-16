@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<app version="1">
+    <name>Pumpkin</name>
+    <coder>Pumpkin contributors</coder>
+    <version>0.3.0+26.4-26.70 (Wii port)</version>
+    <short_description>Java Edition server console</short_description>
+    <long_description>Unofficial Wii port of Pumpkin. Starts a local offline Java Edition server and displays the server log. Configuration, worlds and logs are in sd:/pumpkin. Press RESET to save and exit.</long_description>
+</app>
