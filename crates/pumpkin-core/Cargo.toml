@@ -67,10 +67,6 @@ data-encoding.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 
-# authentication
-reqwest = { workspace = true, features = ["json"] }
-rustls.workspace = true
-
 sha1.workspace = true
 md5.workspace = true
 
@@ -100,7 +96,6 @@ flate2.workspace = true
 
 axum = { workspace = true, features = ["ws"] }
 subtle.workspace = true
-webrtc.workspace = true
 async-trait.workspace = true
 
 
@@ -112,6 +107,14 @@ xxhash-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(not(target_vendor = "ps3"))'.dependencies]
+reqwest = { workspace = true, features = ["json"] }
+rustls.workspace = true
+webrtc.workspace = true
+
+[target.'cfg(target_vendor = "ps3")'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 
 [dev-dependencies]
 tempfile.workspace = true

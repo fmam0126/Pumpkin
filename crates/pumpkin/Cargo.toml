@@ -14,7 +14,6 @@ LegalCopyright = "Copyright © 2026 Aleksander Medvedev"
 
 [dependencies]
 pumpkin-core.workspace = true
-pumpkin-wasm-host.workspace = true
 pumpkin-config.workspace = true
 pumpkin-data = { workspace = true, features = ["default"] }
 pumpkin-gametest.workspace = true
@@ -24,10 +23,14 @@ pumpkin-world.workspace = true
 rayon.workspace = true
 clap.workspace = true
 zip.workspace = true
-rustls.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing.workspace = true
 console-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(not(target_vendor = "ps3"))'.dependencies]
+pumpkin-wasm-host.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -18,15 +18,11 @@ use webrtc::{
     peer_connection::PeerConnection,
 };
 
+use super::super::{MAX_FRAGMENT_SIZE, MAX_FRAME_SIZE};
 use super::ice_router::Registration;
 
 const RELIABLE_CHANNEL: &str = "ReliableDataChannel";
 const UNRELIABLE_CHANNEL: &str = "UnreliableDataChannel";
-// NetherNet splits encoded packets that exceed 10,000 bytes into application-level
-// segments. Larger SCTP messages are rejected by some Bedrock clients.
-const MAX_FRAGMENT_SIZE: usize = 10_000;
-const MAX_FRAGMENTS: usize = u8::MAX as usize + 1;
-pub const MAX_FRAME_SIZE: usize = MAX_FRAGMENT_SIZE * MAX_FRAGMENTS;
 const RELIABLE_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(super) type IncomingSession = (Arc<NetherNetSession>, SocketAddr);

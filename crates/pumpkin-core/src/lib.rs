@@ -1,4 +1,5 @@
 #![deny(clippy::unwrap_used)]
+#![cfg_attr(target_vendor = "ps3", recursion_limit = "512")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 #![allow(clippy::significant_drop_in_scrutinee)]
 // Not warn event sending macros
@@ -12,15 +13,17 @@ use crate::data::VanillaData;
 use crate::logging::{
     ConsoleWriter, GzipRollingLogger, PumpkinCommandCompleter, ReadlineLogWrapper,
 };
-use crate::net::bedrock::{
-    BedrockClient,
-    nethernet::{IceSocket, NetherNetListener, load_or_create_identity_key},
-};
+#[cfg(not(target_vendor = "ps3"))]
+use crate::net::bedrock::BedrockClient;
+#[cfg(not(target_vendor = "ps3"))]
+use crate::net::bedrock::nethernet::{IceSocket, NetherNetListener, load_or_create_identity_key};
 use crate::net::java::JavaClient;
 use crate::net::java::pending::PendingConnection;
 use crate::net::{ClientPlatform, DisconnectReason, PacketHandlerResult, PacketRateLimiter};
+#[cfg(not(target_vendor = "ps3"))]
 use crate::net::{lan_broadcast::LANBroadcast, management::ManagementServer, query};
 use crate::plugin::loader::PluginLoader;
+#[cfg(not(target_vendor = "ps3"))]
 use crate::plugin::server::server_command::ServerCommandEvent;
 use crate::server::{Server, ticker::Ticker};
 use plugin::server::server_load::{LoadType, ServerLoadEvent};
@@ -28,9 +31,12 @@ use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig}
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::{Color, NamedColor};
 use pumpkin_world::world_info::WorldInfoError;
+use rustyline::Config;
 use rustyline::Editor;
+#[cfg(not(target_vendor = "ps3"))]
+use rustyline::error::ReadlineError;
 use rustyline::history::FileHistory;
-use rustyline::{Config, error::ReadlineError};
+#[cfg(not(target_vendor = "ps3"))]
 use std::collections::HashMap;
 use std::io::{ErrorKind, IsTerminal, stdin};
 use std::process::exit;
@@ -41,6 +47,7 @@ use std::time::Duration;
 use std::{net::SocketAddr, sync::LazyLock};
 use tokio::net::TcpListener;
 use tokio::select;
+#[cfg(not(target_vendor = "ps3"))]
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -306,6 +313,7 @@ pub enum ServerSetupError {
 pub struct PumpkinServer {
     pub server: Arc<Server>,
     pub tcp_listener: Option<TcpListener>,
+    #[cfg(not(target_vendor = "ps3"))]
     pub nethernet_listener: Option<NetherNetListener>,
     /// Whether this instance owns the process: on shutdown, a standalone server also stops the
     /// process, while an embedded server only ends its own world.
@@ -344,7 +352,7 @@ impl PumpkinServer {
     /// Binds the listeners, then starts the services and the ticker. Binding comes first, so a
     /// bind error leaves nothing running.
     async fn setup(server: Arc<Server>, standalone: bool) -> Result<Self, ServerSetupError> {
-        #[cfg(target_family = "unix")]
+        #[cfg(all(target_family = "unix", not(target_vendor = "ps3")))]
         adjust_file_descriptor_limit();
 
         let tcp_listener = if server.advanced_config.networking.java.enabled {
@@ -353,10 +361,13 @@ impl PumpkinServer {
             None
         };
 
+        #[cfg(not(target_vendor = "ps3"))]
         let ice_socket = Self::bind_bedrock_ice(&server).await?;
 
+        #[cfg(not(target_vendor = "ps3"))]
         let management = server.advanced_config.networking.management.clone();
 
+        #[cfg(not(target_vendor = "ps3"))]
         if management.enabled {
             let management_server = server.clone();
             server.spawn_task(async move {
@@ -364,6 +375,7 @@ impl PumpkinServer {
             });
         }
 
+        #[cfg(not(target_vendor = "ps3"))]
         if let Some(listener) = &tcp_listener {
             // In the event the user puts 0 for their port, this will allow us to know what port it is running on
             let addr = listener.local_addr().unwrap_or_else(|_| {
@@ -400,11 +412,13 @@ impl PumpkinServer {
                 .map_err(ServerSetupError::TickerSpawn)?;
         };
 
+        #[cfg(not(target_vendor = "ps3"))]
         let nethernet_listener = Self::bind_nethernet(&server, ice_socket).await;
 
         Ok(Self {
             server,
             tcp_listener,
+            #[cfg(not(target_vendor = "ps3"))]
             nethernet_listener,
             standalone,
         })
@@ -425,6 +439,7 @@ impl PumpkinServer {
         })
     }
 
+    #[cfg(not(target_vendor = "ps3"))]
     async fn bind_nethernet(
         server: &Arc<Server>,
         ice_socket: Option<IceSocket>,
@@ -456,6 +471,7 @@ impl PumpkinServer {
     }
 
     /// Binds the UDP port used by Bedrock's `NetherNet` ICE agent.
+    #[cfg(not(target_vendor = "ps3"))]
     async fn bind_bedrock_ice(server: &Arc<Server>) -> Result<Option<IceSocket>, ServerSetupError> {
         let config = &server.advanced_config.networking.bedrock;
         if !config.enabled || !config.nethernet.enabled {
@@ -517,6 +533,7 @@ impl PumpkinServer {
 
     pub async fn start(&self) {
         // Console input belongs to the process, so an embedded server leaves it to the host
+        #[cfg(not(target_vendor = "ps3"))]
         if self.standalone
             && self.server.advanced_config.commands.use_console
             && let Some((wrapper, _, _)) = LOGGER_IMPL.wait()
@@ -535,6 +552,7 @@ impl PumpkinServer {
 
         let tasks = Arc::new(TaskTracker::new());
         let mut master_client_id: u64 = 0;
+        #[cfg(not(target_vendor = "ps3"))]
         let bedrock_clients = Arc::new(Mutex::new(HashMap::new()));
 
         self.server
@@ -542,13 +560,20 @@ impl PumpkinServer {
             .fire(&self.server, ServerLoadEvent::new(LoadType::Startup))
             .await;
 
+        #[cfg(not(target_vendor = "ps3"))]
         self.server.start_telemetry();
+        #[cfg(not(target_vendor = "ps3"))]
         self.server.start_update_checker();
         self.server.management_hub.broadcast_server_started();
 
         while !SHOULD_STOP.load(Ordering::Relaxed) {
             if !self
-                .unified_listener_task(&mut master_client_id, &tasks, &bedrock_clients)
+                .unified_listener_task(
+                    &mut master_client_id,
+                    &tasks,
+                    #[cfg(not(target_vendor = "ps3"))]
+                    &bedrock_clients,
+                )
                 .await
             {
                 break;
@@ -584,6 +609,7 @@ impl PumpkinServer {
         self.shutdown(&tasks).await;
 
         // An embedding host may never set the logger, so don't wait for it
+        #[cfg(not(target_vendor = "ps3"))]
         if let Some(Some((wrapper, _, _))) = LOGGER_IMPL.get()
             && let Some(rl) = wrapper.take_readline()
         {
@@ -623,6 +649,7 @@ impl PumpkinServer {
         tasks.close();
         tasks.wait().await;
 
+        #[cfg(not(target_vendor = "ps3"))]
         self.unload_plugins().await;
 
         info!("Starting save.");
@@ -637,8 +664,14 @@ impl PumpkinServer {
         &self,
         master_client_id_counter: &mut u64,
         tasks: &Arc<TaskTracker>,
-        bedrock_clients: &Arc<Mutex<HashMap<SocketAddr, Arc<BedrockClient>>>>,
+        #[cfg(not(target_vendor = "ps3"))] bedrock_clients: &Arc<
+            Mutex<HashMap<SocketAddr, Arc<BedrockClient>>>,
+        >,
     ) -> bool {
+        #[cfg(not(target_vendor = "ps3"))]
+        let bedrock = resolve_some(self.nethernet_listener.as_ref(), NetherNetListener::accept);
+        #[cfg(target_vendor = "ps3")]
+        let bedrock = std::future::pending::<std::convert::Infallible>();
         select! {
             // Branch for TCP connections (Java Edition)
             tcp_result = resolve_some(self.tcp_listener.as_ref(), tokio::net::TcpListener::accept) => {
@@ -690,7 +723,10 @@ impl PumpkinServer {
             },
 
             // Branch for Bedrock NetherNet connections negotiated over HTTP/WebRTC.
-            nethernet_result = resolve_some(self.nethernet_listener.as_ref(), NetherNetListener::accept) => {
+            nethernet_result = bedrock => {
+                #[cfg(target_vendor = "ps3")]
+                match nethernet_result {}
+                #[cfg(not(target_vendor = "ps3"))]
                 if let Some((session, client_addr)) = nethernet_result {
                     let client_id = *master_client_id_counter;
                     *master_client_id_counter += 1;
@@ -735,6 +771,7 @@ impl PumpkinServer {
         true
     }
 
+    #[cfg(not(target_vendor = "ps3"))]
     fn spawn_bedrock_client_task(&self, client: Arc<BedrockClient>, tasks: &Arc<TaskTracker>) {
         let server = self.server.clone();
         tasks.spawn(async move {
@@ -763,6 +800,7 @@ impl PumpkinServer {
     }
 }
 
+#[cfg(not(target_vendor = "ps3"))]
 fn setup_stdin_console(server: &Arc<Server>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     std::thread::spawn(move || {
@@ -812,6 +850,7 @@ fn setup_stdin_console(server: &Arc<Server>) {
     });
 }
 
+#[cfg(not(target_vendor = "ps3"))]
 fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: Arc<Server>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let (tx_reply, mut rx_reply) = tokio::sync::mpsc::channel(1);
@@ -896,7 +935,7 @@ fn scrub_address(ip: &str) -> String {
         .collect()
 }
 
-#[cfg(target_family = "unix")]
+#[cfg(all(target_family = "unix", not(target_vendor = "ps3")))]
 fn adjust_file_descriptor_limit() {
     let mut rlim = libc::rlimit {
         rlim_cur: 0,

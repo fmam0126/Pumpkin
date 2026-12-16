@@ -3,6 +3,7 @@ use super::*;
 use crate::net::bedrock::BedrockVersions;
 use std::sync::atomic::Ordering;
 
+#[cfg(not(target_vendor = "ps3"))]
 const INCOMPATIBLE_PROTOCOL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Bedrock 1.20.60 (protocol 649) added a 1-byte compression method prefix after `0xFE`.
@@ -27,6 +28,7 @@ fn incompatible_protocol_status(
 impl BedrockClient {
     async fn reject_incompatible_protocol(&self, status: CPlayStatus) {
         self.send_packet(&status).await;
+        #[cfg(not(target_vendor = "ps3"))]
         if let Err(error) = self
             .session
             .flush_reliable(INCOMPATIBLE_PROTOCOL_FLUSH_TIMEOUT)

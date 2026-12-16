@@ -1,6 +1,6 @@
 use crate::{AuthenticationConfig, BookSizeConfig, CompressionConfig, PacketLimiterConfig};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZero;
 use toml_spanner::{Context, Failed, FromToml, Item};
 
@@ -57,9 +57,13 @@ pub struct JavaConfig {
 
 impl Default for JavaConfig {
     fn default() -> Self {
-        let address = "0.0.0.0:25565"
-            .parse()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 25565)));
+        // Field-level config recovery also uses this address. PS3 runs offline.
+        let ip = if cfg!(target_vendor = "ps3") {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let address = SocketAddr::from((ip, 25565));
         let view_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
         let simulation_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
         Self {

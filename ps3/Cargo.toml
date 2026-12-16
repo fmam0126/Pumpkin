@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+exclude = ["target/rust-ps3"]
+
+[package]
+name = "pumpkin-ps3"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+libc = "0.2"
+libm = "0.2"
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_20", "unicode-basic-latin"] }
+ps3 = { path = "target/rust-ps3/crates/ps3", features = ["rsx"] }
+pumpkin = { path = "../crates/pumpkin" }
+pumpkin-config = { path = "../crates/pumpkin-config" }
+pumpkin-core = { path = "../crates/pumpkin-core" }
+rayon = "1.12"
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "net"] }
+toml = { version = "1.2", default-features = false, features = ["display", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+codegen-units = 16
+lto = "off"
+strip = "none"

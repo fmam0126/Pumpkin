@@ -1,0 +1,6 @@
+[libraries.cellSysutil]
+module_id = 0x0009
+functions = [
+    { name = "cellSysutilRegisterCallback", fnid = 0x9d98afa0 },
+    { name = "cellSysutilCheckCallback", fnid = 0x189a74da },
+]

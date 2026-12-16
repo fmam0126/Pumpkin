@@ -1,23 +1,26 @@
-use std::{
-    process::exit,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+#[cfg(not(target_vendor = "ps3"))]
+use std::process::exit;
+use std::{sync::Arc, sync::atomic::Ordering, time::Instant};
 
+#[cfg(not(target_vendor = "ps3"))]
 use pumpkin::DedicatedServerOptions;
-use pumpkin_config::{LoadConfiguration, PumpkinConfig};
+#[cfg(not(target_vendor = "ps3"))]
+use pumpkin_config::LoadConfiguration;
+use pumpkin_config::PumpkinConfig;
 use pumpkin_core::{
     PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
+#[cfg(not(target_vendor = "ps3"))]
 use pumpkin_wasm_host::WasmPluginLoader;
+#[cfg(not(target_vendor = "ps3"))]
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use tracing::{debug, info, warn};
 
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[allow(clippy::too_many_lines)]
+#[cfg(not(target_vendor = "ps3"))]
 pub async fn run(options: DedicatedServerOptions) {
     let time = Instant::now();
 
@@ -72,6 +75,24 @@ pub async fn run(options: DedicatedServerOptions) {
         }
     }
 
+    exit(run_server(config, vanilla_data, time).await);
+}
+
+/// Run with the PS3 launcher's configuration and return control to its display.
+#[cfg(target_vendor = "ps3")]
+pub async fn run(config: PumpkinConfig) -> i32 {
+    let time = Instant::now();
+    run_server(config, VanillaData::load(), time).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_server(config: PumpkinConfig, vanilla_data: VanillaData, time: Instant) -> i32 {
+    #[cfg(target_vendor = "ps3")]
+    info!(
+        "Starting Pumpkin {CARGO_PKG_VERSION} Java Minecraft (Protocol {})",
+        CURRENT_MC_VERSION.protocol_version()
+    );
+    #[cfg(not(target_vendor = "ps3"))]
     info!(
         "{}",
         TextComponent::text(format!(
@@ -113,13 +134,18 @@ pub async fn run(options: DedicatedServerOptions) {
     }
     print_support_links_and_warning();
 
-    let wasm_loader = Arc::new(WasmPluginLoader::new(
-        config.advanced.plugins.verify_signatures,
-    ));
-    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
-    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+    #[cfg(not(target_vendor = "ps3"))]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = {
+        let wasm_loader = Arc::new(WasmPluginLoader::new(
+            config.advanced.plugins.verify_signatures,
+        ));
+        let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
+        vec![wasm_loader, native_wit_loader]
+    };
+    #[cfg(target_vendor = "ps3")]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = Vec::new();
 
-    let pumpkin_server = PumpkinServer::new(
+    let pumpkin_server = match PumpkinServer::new(
         config.basic,
         config.advanced,
         config.telemetry,
@@ -128,11 +154,17 @@ pub async fn run(options: DedicatedServerOptions) {
         true,
     )
     .await
-    .unwrap_or_else(|error| {
-        tracing::error!("{error}");
-        exit(1);
-    });
+    {
+        Ok(server) => server,
+        Err(error) => {
+            tracing::error!("{error}");
+            return 1;
+        }
+    };
+    #[cfg(not(target_vendor = "ps3"))]
     let plugin_wait_time = pumpkin_server.init_plugins().await;
+    #[cfg(target_vendor = "ps3")]
+    let plugin_wait_time = std::time::Duration::ZERO;
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
@@ -190,7 +222,7 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
 
-    exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
+    SERVER_EXIT_CODE.load(Ordering::Acquire)
 }
 
 fn print_support_links_and_warning() {

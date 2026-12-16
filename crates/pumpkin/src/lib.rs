@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// The PS3 launcher supplies its own configuration and console.
+#[cfg(target_vendor = "ps3")]
+pub mod dedicated_server;
+
 /// Selects the server startup path.
 #[derive(Debug, Eq, PartialEq)]
 pub enum StartupCommand {

@@ -1,0 +1,86 @@
+# Pumpkin on PlayStation 3
+
+This builds the existing Pumpkin dedicated server for the Cell PPU. The PS3
+window shows the server log. Join from a separate Java Edition client to play.
+
+## Run in RPCS3
+
+1. Set up [RPCS3](https://rpcs3.net/quickstart) with
+   [Sony's PS3 firmware](https://www.playstation.com/en-us/support/hardware/ps3/system-software/).
+2. Choose **File → Boot SELF/ELF** and open `EBOOT.ELF` from the extracted
+   archive or from `ps3/dist/` after a local build.
+   The first LLVM compilation can take several minutes. Use Vulkan and the
+   default PPU LLVM recompiler for play. The static interpreter starts faster
+   but generating new terrain can take much longer.
+3. Wait for `Server is now running`. Connect from **Java Edition 26.4** on
+   the same PC at `127.0.0.1:25565`. Pumpkin logs joins and leaves on screen
+   and mirrors the output to RPCS3's `TTY.log`.
+4. Close the game window and confirm **Exit Game?** to let Pumpkin save
+   and shut down. A level-four operator can also use `/stop`. Wait for the
+   emulator to finish. Its `TTY.log` should end with `Completed save!` and
+   `The server has stopped.` A forced stop can interrupt a world save.
+
+The PS3 window is output only. The display uses two RSX framebuffers and
+keeps a screenful of recent lines. The bundled bitmap font covers basic
+Latin. Unsupported characters appear as `?`.
+
+### Data and connections
+
+The first boot creates `pumpkin.toml`, `data/` and `world/` under
+`/dev_hdd0/data/PUMPKIN01`. In RPCS3 this is inside the emulator's virtual
+HDD. Edit the configuration with the server stopped. Back up the directory
+before using an existing world.
+
+The default is a single local player, two chunks of view and simulation
+distance, compression off, and the normal Overworld generator. This port
+runs offline, without authentication or encryption. **Keep the listener
+on loopback unless every client on the network is trusted.** A client can
+choose another player's name. For a trusted IPv4 LAN, the listener address
+is under `[networking.java]`. The launcher falls back to loopback for
+missing or invalid addresses and for imported online or proxy settings.
+
+The port leaves Bedrock, management, LAN discovery, telemetry, updates,
+plugins, Nether and End disabled. It uses one Rayon worker, one Tokio
+worker and a bounded blocking pool to keep memory use down.
+
+## Build from the repository root
+
+Install Git, Python 3.10+, Rust via rustup, the normal Pumpkin host build
+prerequisites and [mold](https://github.com/rui314/mold) on `PATH`.
+The tested Windows toolchain used mold 3.0.0 and Rust nightly 2026-12-14.
+
+```sh
+rustup toolchain install nightly --component rust-src
+python ps3/build.py
+```
+
+The build script fetches a pinned
+[rust-ps3](https://github.com/ZephyrCodesStuff/rust-ps3/tree/f875f87c46bed6a53b91472650b6900295f7e491)
+checkout under `ps3/target/` and builds its packaging tools. The first
+build needs internet access for the SDK, Cargo dependencies and Pumpkin's
+normal datapack extraction. The separate PS3 workspace has its own lockfile.
+
+| File | Use |
+| --- | --- |
+| `ps3/dist/EBOOT.ELF` | Stripped PowerPC executable for RPCS3 |
+| `ps3/dist/EBOOT.BIN` | Homebrew FSELF produced by rust-ps3, also bootable in RPCS3 |
+| `ps3/target/pumpkin.elf` | Patched executable with symbols for debugging |
+
+The FSELF requires an environment that accepts homebrew executables.
+Both files were tested in RPCS3 0.0.44-20772 with firmware 4.93, Vulkan
+and a 1280×720 display. Physical PS3 operation remains unverified.
+
+## How the port works
+
+The stock PS3 Rust target is designed for `no_std`. Pumpkin uses `std`,
+Tokio and Rayon. The custom target selects the Unix interfaces in Rust's
+standard library using the Linux GNU ABI, with a PS3 vendor and the
+big-endian PowerPC64 ELFv1 layout. The Rust code under `src/platform/`
+implements the subset used here with CellOS filesystem, socket, timing,
+thread and semaphore calls. The executable runs entirely in the guest.
+
+The SDK supplies the entry point, allocator, kernel bindings and RSX
+swapchain. Its private build copy omits the panic and memory routines
+already supplied by Rust's rebuilt standard library and compiler builtins.
+`sprx.toml` adds the two system utility imports used to receive exit requests.
+The desktop workspace keeps its regular transports and plugin loaders.

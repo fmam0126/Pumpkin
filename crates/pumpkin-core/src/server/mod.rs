@@ -8,6 +8,7 @@ use crate::entity::NBTStorage;
 use crate::entity::player::CustomScoreboard;
 use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
+#[cfg(not(target_vendor = "ps3"))]
 use crate::net::authentication::fetch_mojang_public_keys;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
@@ -423,12 +424,15 @@ impl Server {
         let server = Arc::new(server);
 
         // Fetch / generate keys in background tasks to avoid blocking startup
+        #[cfg(not(target_vendor = "ps3"))]
         let server_clone = server.clone();
+        #[cfg(not(target_vendor = "ps3"))]
         server.spawn_task(async move {
             let key_store = Arc::new(KeyStore::new());
             let _ = server_clone.key_store.set(key_store);
         });
 
+        #[cfg(not(target_vendor = "ps3"))]
         if server.basic_config.allow_chat_reports {
             let server_clone = server.clone();
             server.spawn_task(async move {
@@ -448,6 +452,7 @@ impl Server {
             });
         }
 
+        #[cfg(not(target_vendor = "ps3"))]
         if server.advanced_config.networking.bedrock.online_mode
             && server
                 .advanced_config
