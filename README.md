@@ -26,6 +26,8 @@ and customizable experience. It prioritizes performance and player enjoyment whi
 
 ## Quick Start
 
+For the experimental Nintendo Wii build, see [running Pumpkin in Dolphin and from SD](wii/README.md).
+
 Install on Linux / macOS:
 
 ```sh
