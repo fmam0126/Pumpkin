@@ -6,14 +6,7 @@ mod platform;
 use console::{ConsoleOutput, Display};
 use ps3::sys::syscalls;
 use pumpkin_config::{LoadConfiguration, PumpkinConfig};
-use std::{
-    error::Error,
-    fs,
-    io::Write,
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZero,
-    thread,
-};
+use std::{error::Error, fs, io::Write, net::Ipv4Addr, num::NonZero, thread};
 
 fn configuration() -> Result<PumpkinConfig, Box<dyn Error>> {
     let dir = std::env::current_dir()?;
@@ -42,15 +35,19 @@ fn configuration() -> Result<PumpkinConfig, Box<dyn Error>> {
     net.bedrock.enabled = false;
     net.bedrock.online_mode = false;
     let java = &mut net.java;
-    // An imported desktop config or a fallback after a load error must
-    // never expose an unauthenticated server to the network by default.
-    if !java.enabled
+    // Only fresh PS3 settings opt into LAN play. Imported online settings
+    // and load errors must not expose an unauthenticated listener.
+    if !existing {
+        java.address.set_ip(Ipv4Addr::UNSPECIFIED.into());
+        java.max_players = 1;
+        java.compression.enabled = false;
+    } else if !java.enabled
         || net.proxy.enabled
         || java.online_mode
         || java.authentication.enabled
         || java.encryption
     {
-        java.address = SocketAddr::from((Ipv4Addr::LOCALHOST, java.address.port()));
+        java.address.set_ip(Ipv4Addr::LOCALHOST.into());
     }
     net.proxy.enabled = false;
     java.enabled = true;
@@ -60,9 +57,6 @@ fn configuration() -> Result<PumpkinConfig, Box<dyn Error>> {
     java.view_distance = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
     java.simulation_distance = java.view_distance;
     if !existing {
-        java.max_players = 1;
-        // Save CPU time and compressor buffers on the one-player server.
-        java.compression.enabled = false;
         fs::write(path, toml::to_string(&config)?)?;
     }
     Ok(config)
@@ -79,8 +73,15 @@ fn run() -> Result<i32, Box<dyn Error>> {
     fs::create_dir_all(platform::ROOT)?;
     platform::recover_save()?;
     let config = configuration()?;
-    if !config.advanced.networking.java.address.ip().is_loopback() {
+    let address = config.advanced.networking.java.address;
+    if !address.ip().is_loopback() {
         tracing::warn!("Offline login. Use a trusted network only.");
+    }
+    if address.ip().is_unspecified() {
+        tracing::info!(
+            "Join using this PS3's IP address and port {}",
+            address.port()
+        );
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)

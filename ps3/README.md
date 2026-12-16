@@ -3,6 +3,25 @@
 This builds the existing Pumpkin dedicated server for the Cell PPU. The PS3
 window shows the server log. Join from a separate Java Edition client to play.
 
+**Use only on a trusted LAN.** New installations listen on all IPv4 interfaces
+at `0.0.0.0:25565`. The server runs offline without authentication or
+encryption, so clients can choose another player's name. Keep port forwarding
+off. This default also applies when running in RPCS3.
+
+## Install on a PS3 with custom firmware
+
+1. Copy `Pumpkin-LAN.pkg` to the root of a FAT32 USB stick.
+2. Select **Game → Package Manager → Install Package Files → Standard**
+   on the PS3 and choose the package.
+3. Launch **Pumpkin - LAN Server** and wait for `Server is now running`.
+4. In **Minecraft Java Edition 26.4** on a PC on the same network, choose
+   **Multiplayer → Direct Connection**. Enter the PS3's current IP followed
+   by `:25565`, for example `192.168.1.42:25565`. Find it under
+   [Settings → System Settings → System Information](https://manuals.playstation.net/document/en/ps3/3_10/settings/systeminfo.html).
+   The address `0.0.0.0` on the console means Pumpkin accepts connections
+   on every IPv4 interface.
+5. Select **PS → Quit Game** and let the server finish saving.
+
 ## Run in RPCS3
 
 1. Set up [RPCS3](https://rpcs3.net/quickstart) with
@@ -31,13 +50,14 @@ The first boot creates `pumpkin.toml`, `data/` and `world/` under
 HDD. Edit the configuration with the server stopped. Back up the directory
 before using an existing world.
 
-The default is a single local player, two chunks of view and simulation
-distance, compression off, and the normal Overworld generator. This port
-runs offline, without authentication or encryption. **Keep the listener
-on loopback unless every client on the network is trusted.** A client can
-choose another player's name. For a trusted IPv4 LAN, the listener address
-is under `[networking.java]`. The launcher falls back to loopback for
-missing or invalid addresses and for imported online or proxy settings.
+Existing offline configurations keep their `[networking.java]` address.
+For local-only play, use `address = "127.0.0.1:25565"`. For LAN play with
+an earlier configuration, use `address = "0.0.0.0:25565"`. Missing or
+invalid addresses in an existing file and imported online or proxy
+settings fall back to loopback.
+
+The defaults are one player, two chunks of view and simulation distance,
+compression off and the normal Overworld generator.
 
 The port leaves Bedrock, management, LAN discovery, telemetry, updates,
 plugins, Nether and End disabled. It uses one Rayon worker, one Tokio
@@ -60,8 +80,16 @@ checkout under `ps3/target/` and builds its packaging tools. The first
 build needs internet access for the SDK, Cargo dependencies and Pumpkin's
 normal datapack extraction. The separate PS3 workspace has its own lockfile.
 
+For an installable CFW package, run `python3 ps3/package.py` after building
+the ELF. This separate step can run in WSL. Set `PS3DEV` to the installation
+prefix of [PSL1GHT](https://github.com/ps3dev/PSL1GHT/tree/b457f9554e53d45cc8e475624c3fa0c26200385c/tools).
+Its `bin` directory must contain `make_self_npdrm`, `pkg`, `sfo`, `sfo.xml`
+and `ICON0.PNG`. The script builds a standard homebrew package directly
+from the ELF with title ID `PMPK32604`.
+
 | File | Use |
 | --- | --- |
+| `ps3/dist/Pumpkin-LAN.pkg` | Homebrew installer for custom firmware |
 | `ps3/dist/EBOOT.ELF` | Stripped PowerPC executable for RPCS3 |
 | `ps3/dist/EBOOT.BIN` | Homebrew FSELF produced by rust-ps3, also bootable in RPCS3 |
 | `ps3/target/pumpkin.elf` | Patched executable with symbols for debugging |
