@@ -480,6 +480,8 @@ impl JavaClient {
         let level = world.level.clone();
         let (tx, rx) = oneshot::channel();
         server.compute_pool.spawn(move || {
+            #[cfg(target_vendor = "ps3")]
+            let started = std::time::Instant::now();
             let mut serialized = Vec::with_capacity(valid_chunks.len());
             for chunk in valid_chunks {
                 let pos = Vector2::new(chunk.x, chunk.z);
@@ -500,6 +502,8 @@ impl JavaClient {
                 }
                 serialized.push((pos, Some(Bytes::from(buf))));
             }
+            #[cfg(target_vendor = "ps3")]
+            pumpkin_util::ps3_metrics::record_encoding(serialized.len(), started.elapsed());
             let _ = tx.send(serialized);
         });
 

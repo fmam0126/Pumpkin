@@ -20,6 +20,7 @@ ps3 = { path = "target/rust-ps3/crates/ps3", features = ["rsx"] }
 pumpkin = { path = "../crates/pumpkin" }
 pumpkin-config = { path = "../crates/pumpkin-config" }
 pumpkin-core = { path = "../crates/pumpkin-core" }
+pumpkin-util = { path = "../crates/pumpkin-util" }
 rayon = "1.12"
 spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "time", "net"] }

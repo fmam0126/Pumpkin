@@ -3834,9 +3834,16 @@ impl Player {
                         }
                         _ => Vec::new(),
                     };
+                    #[cfg(target_vendor = "ps3")]
+                    let started = Instant::now();
                     let encoded = crate::net::ChunkSender::encode_batch_shared(
                         &batch,
                         &world.encoded_chunk_cache,
+                    );
+                    #[cfg(target_vendor = "ps3")]
+                    pumpkin_util::ps3_metrics::record_encoding(
+                        batch.chunks.len(),
+                        started.elapsed(),
                     );
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let commit = self.chunk_sender.try_lock().map_or_else(

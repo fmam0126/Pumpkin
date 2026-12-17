@@ -46,6 +46,8 @@ impl Ticker {
     pub fn run(server: &Arc<Server>) {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.
         let base = Instant::now();
+        #[cfg(target_vendor = "ps3")]
+        pumpkin_util::ps3_metrics::start(base);
         let mut schedule = TickSchedule::new();
         server.game_test_driver.set_ticker_running(true);
 
@@ -121,6 +123,10 @@ impl Ticker {
             }
 
             server.update_tick_times(tick_duration_nanos);
+            #[cfg(target_vendor = "ps3")]
+            pumpkin_util::ps3_metrics::record_tick(Duration::from_nanos(
+                tick_duration_nanos as u64,
+            ));
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;

@@ -1860,9 +1860,13 @@ impl GenerationSchedule {
                         let level = level.clone();
 
                         self.generation_pool.spawn(move || {
+                            #[cfg(target_vendor = "ps3")]
+                            let started = Instant::now();
                             let result = crate::chunk_system::worker_logic::run_generation(
                                 pos, cache, stage, &level,
                             );
+                            #[cfg(target_vendor = "ps3")]
+                            pumpkin_util::ps3_metrics::record_generation(started.elapsed());
                             let _ = send_chunk.send((pos, result));
                         });
                     }

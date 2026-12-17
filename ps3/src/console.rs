@@ -5,6 +5,7 @@ use ps3::{
     rsx::{Context, Error, FlipMode, Framebuffer, Swapchain, video},
     sys::{SYS_MEMORY_PAGE_SIZE_1M, sys_memory_allocate, syscalls},
 };
+use pumpkin_util::ps3_metrics::{Sample, take_sample};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -14,12 +15,14 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 const FONT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const WIDTH: usize = get_raster_width(FONT, HEIGHT);
 const ROW_HEIGHT: usize = HEIGHT.val() + 3;
+const STATUS_ROWS: usize = 3;
 const MARGIN: usize = 24;
 const IO_BYTES: usize = 1024 * 1024;
 const COMMAND_BYTES: u32 = 64 * 1024;
@@ -98,6 +101,8 @@ pub struct Display {
     context: Context,
     swapchain: Swapchain,
     last_drawn: [u64; 2],
+    status: String,
+    status_buffers_left: u8,
 }
 
 impl Display {
@@ -119,13 +124,13 @@ impl Display {
             .resolution();
         let cols = (size.width as usize).saturating_sub(2 * MARGIN) / WIDTH;
         let rows = (size.height as usize).saturating_sub(2 * MARGIN) / ROW_HEIGHT;
-        if rows == 0 || cols == 0 {
+        if rows <= STATUS_ROWS || cols == 0 {
             return Err(Error::InvalidArgument);
         }
         LOG.set(Mutex::new(Log {
-            lines: VecDeque::with_capacity(rows),
+            lines: VecDeque::with_capacity(rows - STATUS_ROWS),
             cols,
-            rows,
+            rows: rows - STATUS_ROWS,
             escape: false,
             generation: 1,
         }))
@@ -140,23 +145,29 @@ impl Display {
             context,
             swapchain,
             last_drawn: [0; 2],
+            status: String::new(),
+            status_buffers_left: 0,
         })
     }
 
     pub fn present(&mut self) -> Result<(), Error> {
+        if let Some(sample) = take_sample() {
+            self.status = format_status(&sample);
+            syscalls::sys_tty_write(&self.status);
+            self.status_buffers_left = 2;
+        }
         let back = self.swapchain.back_buffer().ok_or(Error::InvalidContext)?;
         let log = LOG
             .get()
             .ok_or(Error::InvalidContext)?
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.last_drawn[0] != log.generation {
-            self.last_drawn[0] = log.generation;
-            let lines = log.lines.clone();
-            drop(log);
-            draw(back, &lines);
-        } else {
-            drop(log);
+        let lines = (self.last_drawn[0] != log.generation).then(|| log.lines.clone());
+        self.last_drawn[0] = log.generation;
+        drop(log);
+        if lines.is_some() || self.status_buffers_left > 0 {
+            draw(back, &self.status, lines.as_ref());
+            self.status_buffers_left = self.status_buffers_left.saturating_sub(1);
         }
         // No CPU writes to this buffer until the following flip releases it.
         unsafe { self.swapchain.present(&mut self.context)? };
@@ -171,7 +182,35 @@ impl Display {
     }
 }
 
-fn draw(back: &Framebuffer, lines: &VecDeque<String>) {
+fn format_status(sample: &Sample) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    let heap = ps3::get_heap_stats();
+    // The SDK wrapper allocates the two-word output buffer on the stack.
+    let free = unsafe { syscalls::sys_memory_get_user_memory_size() }
+        .map(|(_, bytes)| format!("{:.1} MiB", f64::from(bytes) / MIB))
+        .unwrap_or_else(|_| "n/a".into());
+    let timings = match sample.avg_tick() {
+        Some(avg) => format!("avg {:.1} max {:.1} ms", ms(avg), ms(sample.max_tick)),
+        None => "no completed ticks".into(),
+    };
+    format!(
+        "TICK {}/{:.2}s {:.2} TPS {timings}\n\
+         MEM  heap {:.1}/{:.1} MiB | free {free}\n\
+         GEN  {} stages {:.1} ms | ENC {} chunks {:.1} ms\n",
+        sample.ticks,
+        sample.elapsed.as_secs_f64(),
+        sample.tps(),
+        heap.active_bytes as f64 / MIB,
+        heap.claimed_bytes as f64 / MIB,
+        sample.stages,
+        ms(sample.generation_time),
+        sample.chunks,
+        ms(sample.encoding_time),
+    )
+}
+
+fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
     let pitch = back.pitch() as usize / size_of::<u32>();
     let storage = back.storage();
     // Only the boot thread writes the unsubmitted, 64-byte-aligned back buffer.
@@ -181,15 +220,28 @@ fn draw(back: &Framebuffer, lines: &VecDeque<String>) {
             storage.size() as usize / size_of::<u32>(),
         )
     };
-    pixels.fill(0);
-    for (row, line) in lines.iter().enumerate() {
+    // A new sample alone only needs to clear and repaint the three header rows.
+    let clear = if lines.is_some() {
+        pixels.len()
+    } else {
+        (MARGIN + STATUS_ROWS * ROW_HEIGHT) * pitch
+    };
+    pixels[..clear].fill(0);
+    let cols = (back.resolution().width as usize - 2 * MARGIN) / WIDTH;
+    let header = status
+        .lines()
+        .chain(std::iter::repeat(""))
+        .take(STATUS_ROWS);
+    let body = lines.into_iter().flatten().map(String::as_str);
+    for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {
+            Some("TICK" | "MEM" | "GEN") => [109, 200, 255],
             Some("WARN") => [255, 193, 90],
             Some("ERROR") => [255, 105, 97],
             Some("INFO") => [105, 217, 163],
             _ => [227, 232, 239],
         };
-        for (col, ch) in line.chars().enumerate() {
+        for (col, ch) in line.chars().take(cols).enumerate() {
             if ch == ' ' {
                 continue;
             }

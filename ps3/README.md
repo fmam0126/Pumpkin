@@ -43,6 +43,29 @@ The PS3 window is output only. The display uses two RSX framebuffers and
 keeps a screenful of recent lines. The bundled bitmap font covers basic
 Latin. Unsupported characters appear as `?`.
 
+### Read the performance display
+
+Three rows above the log refresh about every five seconds. The same samples
+go to the local TTY. They stay on the console or in RPCS3's `TTY.log`.
+
+- **TICK** shows completed ticks, elapsed seconds, ticks per second (TPS)
+  and average and longest tick work in milliseconds. The normal target is
+  20 TPS, or 50 ms per tick. Sleep counts towards elapsed time only.
+  Catch-up can briefly exceed 20 TPS. A stall can leave a window with no
+  completed ticks.
+- **MEM** shows live and reserved Rust heap memory, then free PS3 user
+  memory, in MiB. A failed firmware query shows `n/a`. These snapshots
+  can miss brief peaks.
+- **GEN** counts generation stages and sums their worker times. Each chunk
+  needs several stages and workers can overlap. **ENC** counts inputs to
+  Java chunk encoding batches, including cache hits, and sums the time
+  spent preparing those batches. Both report milliseconds in the window
+  where the job finishes. Network delivery time is separate.
+
+To compare builds, use the same seed, client and settings. Record the
+display during login, while standing still and while exploring new terrain.
+Save, quit and repeat on the saved world to isolate generation costs.
+
 ### Data and connections
 
 The first boot creates `pumpkin.toml`, `data/` and `world/` under
@@ -59,7 +82,7 @@ settings fall back to loopback.
 The defaults are one player, two chunks of view and simulation distance,
 compression off and the normal Overworld generator.
 
-The port leaves Bedrock, management, LAN discovery, telemetry, updates,
+The port leaves Bedrock, management, LAN discovery, remote telemetry, updates,
 plugins, Nether and End disabled. It uses one Rayon worker, one Tokio
 worker and a bounded blocking pool to keep memory use down.
 
@@ -95,8 +118,10 @@ from the ELF with title ID `PMPK32604`.
 | `ps3/target/pumpkin.elf` | Patched executable with symbols for debugging |
 
 The FSELF requires an environment that accepts homebrew executables.
-Both files were tested in RPCS3 0.0.44-20772 with firmware 4.93, Vulkan
-and a 1280×720 display. Physical PS3 operation remains unverified.
+The original ELF and FSELF were tested in RPCS3 0.0.44-20772 with firmware
+4.93, Vulkan and a 1280×720 display. The LAN package (01.01) hosted a
+Java client on a physical PS3 with custom firmware. The performance display
+still needs a physical PS3 check.
 
 ## How the port works
 

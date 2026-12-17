@@ -21,6 +21,8 @@ pub mod loot_table;
 pub mod math;
 pub mod noise;
 pub mod permission;
+#[cfg(any(target_vendor = "ps3", test))]
+pub mod ps3_metrics;
 pub mod random;
 pub mod registry;
 pub mod resource_location;

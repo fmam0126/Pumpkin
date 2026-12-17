@@ -3002,6 +3002,7 @@ dependencies = [
  "pumpkin",
  "pumpkin-config",
  "pumpkin-core",
+ "pumpkin-util",
  "rayon",
  "spin 0.10.1",
  "tokio",
