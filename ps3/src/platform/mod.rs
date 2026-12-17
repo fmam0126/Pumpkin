@@ -17,7 +17,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(feature = "spe"))]
 pub const ROOT: &str = "/dev_hdd0/data/PUMPKIN01";
+#[cfg(feature = "spe")]
+pub const ROOT: &str = "/dev_hdd0/data/PUMPKNSPE";
 
 pub(crate) use files::recover_save;
 pub(crate) use threads::register as init_thread;

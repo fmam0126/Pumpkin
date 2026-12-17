@@ -2654,6 +2654,7 @@ dependencies = [
  "lock_api",
  "ps3-macros",
  "ps3-rsx-asm",
+ "ps3-spu-asm",
  "ps3-sys",
  "serde",
  "talc",
@@ -2666,12 +2667,17 @@ version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "ps3-rsx-asm",
+ "ps3-spu-asm",
  "quote",
  "syn 2.0.119",
 ]
 
 [[package]]
 name = "ps3-rsx-asm"
+version = "0.1.0"
+
+[[package]]
+name = "ps3-spu-asm"
 version = "0.1.0"
 
 [[package]]
@@ -3003,6 +3009,7 @@ dependencies = [
  "pumpkin-config",
  "pumpkin-core",
  "pumpkin-util",
+ "pumpkin-world",
  "rayon",
  "spin 0.10.1",
  "tokio",

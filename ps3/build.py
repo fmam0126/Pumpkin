@@ -62,14 +62,18 @@ def prepare():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--link-only", action="store_true", help="Reuse the compiled archive")
+    parser.add_argument("--spe", action="store_true", help="Build the experimental SPE encoder")
     args = parser.parse_args()
     prepare()
+    # Keep --link-only and packaging from mixing the two variants.
+    target = TARGET / "spe" if args.spe else TARGET
+    dist = DIST / "spe" if args.spe else DIST
     if not args.link_only:
-        run("cargo", "+nightly", "build", "--locked", "--release", "--target-dir", TARGET, "--target",
+        run("cargo", "+nightly", "build", "--locked", "--release", "--target-dir", target, "--target",
             HERE / f"{TRIPLE}.json", "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
-            "-Zbuild-std-features=compiler-builtins-mem")
-    archive = TARGET / TRIPLE / "release/libpumpkin_ps3.a"
-    elf = TARGET / "pumpkin.elf"
+            "-Zbuild-std-features=compiler-builtins-mem", *(["--features", "spe"] if args.spe else []))
+    archive = target / TRIPLE / "release/libpumpkin_ps3.a"
+    elf = target / "pumpkin.elf"
     run("mold", "-m", "elf64ppc", "--image-base=0x10000", "-e", "_start", "--no-rosegment",
         "-z", "separate-loadable-segments", "-z", "norelro", "-Bstatic", "--gc-sections",
         "-u", "_start", "-u", "sys_process_param", "-u", "sys_proc_prx_param",
@@ -82,13 +86,13 @@ def main():
     # other function. RPCS3 can then recognize the whole table.
     run(objcopy, "--change-start=16", elf)
     run(tools / "moldier", "patch", elf)
-    stripped = TARGET / "EBOOT.ELF"
+    stripped = target / "EBOOT.ELF"
     run(objcopy, "--strip-all", elf, stripped)
-    run(tools / "moldiest", stripped, TARGET / "EBOOT.BIN")
-    DIST.mkdir(exist_ok=True)
-    shutil.copyfile(stripped, DIST / "EBOOT.ELF")
-    shutil.copyfile(TARGET / "EBOOT.BIN", DIST / "EBOOT.BIN")
-    print(f"Built {DIST / 'EBOOT.ELF'} for RPCS3 and {DIST / 'EBOOT.BIN'} for PS3.")
+    run(tools / "moldiest", stripped, target / "EBOOT.BIN")
+    dist.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(stripped, dist / "EBOOT.ELF")
+    shutil.copyfile(target / "EBOOT.BIN", dist / "EBOOT.BIN")
+    print(f"Built {dist / 'EBOOT.ELF'} for RPCS3 and {dist / 'EBOOT.BIN'} for PS3.")
 
 
 if __name__ == "__main__":

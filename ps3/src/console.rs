@@ -22,7 +22,7 @@ const FONT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const WIDTH: usize = get_raster_width(FONT, HEIGHT);
 const ROW_HEIGHT: usize = HEIGHT.val() + 3;
-const STATUS_ROWS: usize = 3;
+const STATUS_ROWS: usize = 3 + cfg!(feature = "spe") as usize;
 const MARGIN: usize = 24;
 const IO_BYTES: usize = 1024 * 1024;
 const COMMAND_BYTES: u32 = 64 * 1024;
@@ -153,6 +153,8 @@ impl Display {
     pub fn present(&mut self) -> Result<(), Error> {
         if let Some(sample) = take_sample() {
             self.status = format_status(&sample);
+            #[cfg(feature = "spe")]
+            self.status.push_str(&crate::spe::status());
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
         }
@@ -220,7 +222,7 @@ fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
             storage.size() as usize / size_of::<u32>(),
         )
     };
-    // A new sample alone only needs to clear and repaint the three header rows.
+    // A new sample alone only needs to clear and repaint the header rows.
     let clear = if lines.is_some() {
         pixels.len()
     } else {
@@ -235,7 +237,7 @@ fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
     let body = lines.into_iter().flatten().map(String::as_str);
     for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {
-            Some("TICK" | "MEM" | "GEN") => [109, 200, 255],
+            Some("TICK" | "MEM" | "GEN" | "SPE") => [109, 200, 255],
             Some("WARN") => [255, 193, 90],
             Some("ERROR") => [255, 105, 97],
             Some("INFO") => [105, 217, 163],

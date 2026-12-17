@@ -872,15 +872,23 @@ impl BlockPalette {
                     }
                 } else {
                     let bits_per_entry = raw_bits_per_entry.max(BLOCK_NETWORK_MIN_MAP_BITS);
-                    let (palette, packed) = self.to_palette_and_packed_data(bits_per_entry);
-
-                    NetworkSerialization {
+                    let indirect = |palette: &[BlockStateId], packed_data| NetworkSerialization {
                         bits_per_entry,
                         palette: NetworkPalette::Indirect(
                             palette.iter().map(|v| v.as_u16()).collect(),
                         ),
-                        packed_data: packed,
+                        packed_data,
+                    };
+                    #[cfg(all(target_vendor = "ps3", feature = "ps3-spe"))]
+                    if bits_per_entry == 4
+                        && let PaletteStorage::Indexed(indices) = &data.storage
+                        && let Some(pack) = spe::PACK_4BIT.get()
+                        && let Some(packed) = pack(indices.as_flattened().as_flattened())
+                    {
+                        return indirect(&data.palette, packed);
                     }
+                    let (palette, packed) = self.to_palette_and_packed_data(bits_per_entry);
+                    indirect(&palette, packed)
                 }
             }
         }
@@ -1332,6 +1340,15 @@ pub struct BeNetworkSerialization<V> {
 
 // TODO: Do our own testing; do we really need to handle network and disk serialization differently?
 pub type BlockPalette = PalettedContainer<BlockStateId, 16>;
+
+#[cfg(all(target_vendor = "ps3", feature = "ps3-spe"))]
+pub mod spe {
+    pub type PackedSection = [i64; super::BlockPalette::VOLUME / 16];
+    type Packer = fn(&[u8]) -> Option<Box<PackedSection>>;
+
+    /// The experimental PS3 binary returns None to use the usual PPU packer.
+    pub static PACK_4BIT: std::sync::OnceLock<Packer> = std::sync::OnceLock::new();
+}
 const BLOCK_DISK_MIN_BITS: u8 = 4;
 const BLOCK_NETWORK_MIN_MAP_BITS: u8 = 4;
 const BLOCK_NETWORK_MAX_MAP_BITS: u8 = 8;

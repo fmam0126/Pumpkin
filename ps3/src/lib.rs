@@ -2,6 +2,8 @@
 
 mod console;
 mod platform;
+#[cfg(feature = "spe")]
+mod spe;
 
 use console::{ConsoleOutput, Display};
 use ps3::sys::syscalls;
@@ -83,6 +85,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
             address.port()
         );
     }
+    #[cfg(feature = "spe")]
+    let _encoder = spe::start();
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build_global()?;

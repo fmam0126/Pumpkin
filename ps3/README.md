@@ -98,6 +98,42 @@ The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
 executable size. The desktop profile is unchanged.
 
+### Optional SPE experiment
+
+The normal build stays on the PPU. To try the experimental encoder with
+the tools below, run both commands with `--spe`.
+
+```sh
+python ps3/build.py --spe
+python3 ps3/package.py --spe
+```
+
+Boot `ps3/dist/spe/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/spe/Pumpkin-SPE.pkg` on custom firmware. **Pumpkin - SPE Test**
+(01.04, `PMSE32604`) installs alongside the normal server. It starts with
+its own configuration and world under `/dev_hdd0/data/PUMPKNSPE`. The same
+offline LAN defaults apply. To compare an existing save, stop both builds
+and copy a backup of the complete data directory into the test directory.
+
+One raw SPE packs indexed 4-bit block sections for outgoing Java chunks.
+It reads 4,096 indices by DMA and writes 256 packed longs back. The PPU
+waits for each response. The transfer and wait count toward encoding time,
+so this experiment can cost more than it saves. Generation, simulation,
+saves and chunk limits are unchanged.
+
+The **SPE** row reports cumulative completed sections, average round-trip
+time in microseconds and eligible sections handled by the PPU as fallbacks.
+The two startup checks are excluded.
+Busy requests run on the PPU. A failed startup check, invalid reply or
+missing reply disables the worker for that session. A cached chunk may
+need no packing.
+
+For a hardware comparison, restore the same backup before each run.
+Record the status rows during login, while standing still for 30 seconds
+and while walking the same route across a chunk boundary. Check that
+`SPE` stays on and the section count rises when new chunks arrive.
+Quit through the PS menu and rejoin to check the saved position.
+
 ## Build from the repository root
 
 Install Git, Python 3.10+, Rust via rustup, the normal Pumpkin host build
