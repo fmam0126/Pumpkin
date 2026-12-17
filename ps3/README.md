@@ -10,6 +10,11 @@ off. This default also applies when running in RPCS3.
 
 ## Install on a PS3 with custom firmware
 
+Back up `/dev_hdd0/data/PUMPKIN01` while the server is stopped. Packages
+01.01 (LAN), 01.02 (performance display) and 01.03 (optimized build)
+share the same title ID and save directory. Install 01.02 first if you
+want a baseline. You can also go straight from 01.01 to 01.03.
+
 1. Copy `Pumpkin-LAN.pkg` to the root of a FAT32 USB stick.
 2. Select **Game → Package Manager → Install Package Files → Standard**
    on the PS3 and choose the package.
@@ -36,8 +41,9 @@ off. This default also applies when running in RPCS3.
    and mirrors the output to RPCS3's `TTY.log`.
 4. Close the game window and confirm **Exit Game?** to let Pumpkin save
    and shut down. A level-four operator can also use `/stop`. Wait for the
-   emulator to finish. Its `TTY.log` should end with `Completed save!` and
-   `The server has stopped.` A forced stop can interrupt a world save.
+   emulator to finish. Look for `Completed save!` and `The server has stopped.`
+   in `TTY.log`. One last performance sample can follow these lines.
+   A forced stop can interrupt a world save.
 
 The PS3 window is output only. The display uses two RSX framebuffers and
 keeps a screenful of recent lines. The bundled bitmap font covers basic
@@ -56,8 +62,8 @@ go to the local TTY. They stay on the console or in RPCS3's `TTY.log`.
 - **MEM** shows live and reserved Rust heap memory, then free PS3 user
   memory, in MiB. A failed firmware query shows `n/a`. These snapshots
   can miss brief peaks.
-- **GEN** counts generation stages and sums their worker times. Each chunk
-  needs several stages and workers can overlap. **ENC** counts inputs to
+- **GEN** counts generation stage jobs, including failed attempts, and sums
+  their elapsed times. Several workers can overlap. **ENC** counts inputs to
   Java chunk encoding batches, including cache hits, and sums the time
   spent preparing those batches. Both report milliseconds in the window
   where the job finishes. Network delivery time is separate.
@@ -83,8 +89,14 @@ The defaults are one player, two chunks of view and simulation distance,
 compression off and the normal Overworld generator.
 
 The port leaves Bedrock, management, LAN discovery, remote telemetry, updates,
-plugins, Nether and End disabled. It uses one Rayon worker, one Tokio
-worker and a bounded blocking pool to keep memory use down.
+plugins, Nether and End disabled. Tokio uses one worker and at most two
+blocking threads. Rayon uses one global worker plus dedicated workers for
+simulation (one), compute (one), chunk I/O (one) and generation (two).
+The background stronghold search runs on its own thread.
+
+The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
+`pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
+executable size. The desktop profile is unchanged.
 
 ## Build from the repository root
 

@@ -28,7 +28,7 @@ def main():
         files.mkdir(parents=True)
         shutil.copyfile(TOOLS / "ICON0.PNG", root / "ICON0.PNG")
         sfo = ET.parse(TOOLS / "sfo.xml")
-        sfo.find("value[@name='APP_VER']").text = "01.02"
+        sfo.find("value[@name='APP_VER']").text = "01.03"
         sfo.write(work / "sfo.xml", encoding="utf-8", xml_declaration=True)
         subprocess.run(
             [

@@ -189,6 +189,12 @@ impl GlobalStructureCache {
                     // Global Rayon workers may block on this result, so the search must never
                     // run on that pool: use a private pool, or this thread alone if none can be built.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // The dedicated search thread is enough for the PS3's single-worker pool.
+                        if cfg!(target_vendor = "ps3") {
+                            return Self::calculate_strongholds_sequential(
+                                seed, placement, &router,
+                            );
+                        }
                         rayon::ThreadPoolBuilder::new()
                             .thread_name(|i| format!("Stronghold-Rings-{i}"))
                             .build()
