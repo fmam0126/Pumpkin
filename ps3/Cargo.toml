@@ -13,7 +13,11 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
-spe = ["ps3/spu", "dep:pumpkin-world"]
+spe = ["ps3/spu", "pumpkin-world/ps3-spe"]
+density = ["ps3/spu", "pumpkin-world/ps3-density", "dep:ps3-spu-asm"]
+
+[build-dependencies]
+ps3-spu-asm = { path = "target/rust-ps3/crates/ps3-spu-asm", optional = true }
 
 [dependencies]
 libc = "0.2"
@@ -24,7 +28,7 @@ pumpkin = { path = "../crates/pumpkin" }
 pumpkin-config = { path = "../crates/pumpkin-config" }
 pumpkin-core = { path = "../crates/pumpkin-core" }
 pumpkin-util = { path = "../crates/pumpkin-util" }
-pumpkin-world = { path = "../crates/pumpkin-world", optional = true, features = ["ps3-spe"] }
+pumpkin-world = { path = "../crates/pumpkin-world", optional = true }
 rayon = "1.12"
 spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "time", "net"] }

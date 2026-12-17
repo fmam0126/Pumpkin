@@ -17,10 +17,12 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(feature = "spe"))]
+#[cfg(not(any(feature = "spe", feature = "density")))]
 pub const ROOT: &str = "/dev_hdd0/data/PUMPKIN01";
-#[cfg(feature = "spe")]
+#[cfg(all(feature = "spe", not(feature = "density")))]
 pub const ROOT: &str = "/dev_hdd0/data/PUMPKNSPE";
+#[cfg(feature = "density")]
+pub const ROOT: &str = "/dev_hdd0/data/PUMPKNDEN";
 
 pub(crate) use files::recover_save;
 pub(crate) use threads::register as init_thread;

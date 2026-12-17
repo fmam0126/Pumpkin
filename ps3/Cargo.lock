@@ -3005,6 +3005,7 @@ dependencies = [
  "libm",
  "noto-sans-mono-bitmap",
  "ps3",
+ "ps3-spu-asm",
  "pumpkin",
  "pumpkin-config",
  "pumpkin-core",

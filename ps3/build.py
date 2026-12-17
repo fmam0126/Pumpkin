@@ -62,16 +62,21 @@ def prepare():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--link-only", action="store_true", help="Reuse the compiled archive")
-    parser.add_argument("--spe", action="store_true", help="Build the experimental SPE encoder")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--spe", action="store_const", dest="variant", const="spe",
+                            help="Build the experimental SPE palette encoder")
+    experiment.add_argument("--density", action="store_const", dest="variant", const="density",
+                            help="Build the asynchronous SPE terrain experiment")
     args = parser.parse_args()
     prepare()
-    # Keep --link-only and packaging from mixing the two variants.
-    target = TARGET / "spe" if args.spe else TARGET
-    dist = DIST / "spe" if args.spe else DIST
+    # Keep --link-only and packaging from mixing variants.
+    target = TARGET / (args.variant or "")
+    dist = DIST / (args.variant or "")
     if not args.link_only:
         run("cargo", "+nightly", "build", "--locked", "--release", "--target-dir", target, "--target",
             HERE / f"{TRIPLE}.json", "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
-            "-Zbuild-std-features=compiler-builtins-mem", *(["--features", "spe"] if args.spe else []))
+            "-Zbuild-std-features=compiler-builtins-mem",
+            *(["--features", args.variant] if args.variant else []))
     archive = target / TRIPLE / "release/libpumpkin_ps3.a"
     elf = target / "pumpkin.elf"
     run("mold", "-m", "elf64ppc", "--image-base=0x10000", "-e", "_start", "--no-rosegment",

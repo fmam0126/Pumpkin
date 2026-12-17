@@ -191,12 +191,8 @@ impl<'a> ChunkNoiseGenerator<'a> {
     }
 
     pub fn sample_density(&mut self) -> ChunkDensities {
-        #[cfg(target_vendor = "ps3")]
-        let start = std::time::Instant::now();
         let mut density = DensityBuffer::acquire(&self.volume);
         self.router.final_density_volume(&mut density, &self.volume);
-        #[cfg(target_vendor = "ps3")]
-        let split = std::time::Instant::now();
         let veins = self.ore_veins.then(|| {
             let mut toggle = DensityBuffer::acquire(&self.volume);
             self.router.vein_toggle_volume(&mut toggle, &self.volume);
@@ -204,16 +200,6 @@ impl<'a> ChunkNoiseGenerator<'a> {
             self.router.vein_ridged_volume(&mut ridged, &self.volume);
             [toggle, ridged]
         });
-        #[cfg(target_vendor = "ps3")]
-        {
-            let vein_time = split.elapsed();
-            pumpkin_util::ps3_metrics::record_generation(|g| {
-                g.density.record(split - start);
-                if veins.is_some() {
-                    g.veins.record(vein_time);
-                }
-            });
-        }
         ChunkDensities { density, veins }
     }
 

@@ -1,6 +1,7 @@
 //! One raw SPE packs indexed Java block sections. At most one transfer is in flight.
 
-use ps3::spu::{self, DmaBuf, RawSpu, mmio, spu_program};
+use crate::mailbox::{JOB_TIMEOUT, Mailbox, STARTUP_TIMEOUT};
+use ps3::spu::{self, DmaBuf, spu_program};
 use pumpkin_world::chunk::palette::{
     BlockPalette,
     spe::{PACK_4BIT, PackedSection},
@@ -9,17 +10,13 @@ use std::{
     error::Error,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering, fence},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 // The local-store layout and transfer sizes below are fixed by this kernel.
 const _: () = assert!(BlockPalette::VOLUME == 4096 && size_of::<PackedSection>() == 2048);
-const ADDRESSES: usize = 0x1000;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-const JOB_TIMEOUT: Duration = Duration::from_millis(5);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 const KERNEL: &[u8] = &spu_program! {
     lqa     r3, 0x1000;             // PPU input/output addresses
@@ -79,8 +76,7 @@ order:
 };
 
 struct Worker {
-    spu: Option<RawSpu>,
-    token: u32,
+    mailbox: Option<Mailbox>,
     input: DmaBuf<[u8; BlockPalette::VOLUME]>,
     output: DmaBuf<PackedSection>,
 }
@@ -88,8 +84,7 @@ struct Worker {
 // DMA never points into a chunk, a packet, or the stack. Even after a timeout
 // these buffers stay mapped and are never reused by another job.
 static WORKER: Mutex<Worker> = Mutex::new(Worker {
-    spu: None,
-    token: 0,
+    mailbox: None,
     input: DmaBuf::new([0; BlockPalette::VOLUME]),
     output: DmaBuf::new([0; BlockPalette::VOLUME / 16]),
 });
@@ -109,30 +104,18 @@ static TOTALS: spin::Mutex<Totals> = spin::Mutex::new(Totals {
     fallbacks: 0,
 });
 
-fn try_send(spu: &RawSpu, token: u32) -> bool {
-    if (spu.read_mmio(mmio::SPU_MBOX_STAT) >> 8) & 0xff == 0 {
-        return false;
-    }
-    spu.write_mmio(mmio::SPU_IN_MBOX, token);
-    true
-}
-
 impl Worker {
     fn initialize(&mut self) -> Result<(), Box<dyn Error>> {
         // Count eligible PPU fallbacks even if the SPE fails its startup checks.
         PACK_4BIT
             .set(pack)
             .map_err(|_| "encoder already installed")?;
-        let message = |error: spu::SpuError| error.to_string();
-        spu::initialize(6, 1).map_err(message)?;
-        let spu = RawSpu::create().map_err(message)?;
-        spu.write_ls(0, KERNEL).map_err(message)?;
-        spu.write_ls_u32(ADDRESSES, self.input.ea().try_into()?)
-            .map_err(message)?;
-        spu.write_ls_u32(ADDRESSES + 4, self.output.ea_mut().try_into()?)
-            .map_err(message)?;
-        spu.run(0);
-        self.spu = Some(spu);
+        spu::initialize(6, 1).map_err(|error| error.to_string())?;
+        self.mailbox = Some(Mailbox::start(
+            KERNEL,
+            self.input.ea(),
+            self.output.ea_mut(),
+        )?);
 
         // Two complementary patterns exercise every nibble and catch stale DMA.
         for mask in [0, -1] {
@@ -151,28 +134,12 @@ impl Worker {
     }
 
     fn dispatch(&mut self, indices: &[u8], timeout: Duration) -> Option<Box<PackedSection>> {
-        let spu = self.spu.as_ref()?;
+        let mailbox = self.mailbox.as_mut()?;
         self.input.copy_from_slice(indices);
-        self.token = self.token.wrapping_add(1).max(1);
-        // Order cached XDR accesses on both sides of the mailbox handoff.
-        fence(Ordering::SeqCst);
-        if !try_send(spu, self.token) {
+        if !mailbox.submit(0) || mailbox.collect(timeout).is_err() {
             return None;
         }
-        let start = Instant::now();
-        loop {
-            if let Some(reply) = spu.try_read_out_mbox() {
-                if reply != self.token {
-                    return None;
-                }
-                fence(Ordering::SeqCst);
-                return Some(Box::new(self.output.read_volatile()));
-            }
-            if start.elapsed() >= timeout {
-                return None;
-            }
-            std::hint::spin_loop();
-        }
+        Some(Box::new(self.output.read_volatile()))
     }
 }
 
@@ -216,22 +183,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
         ACTIVE.store(false, Ordering::Relaxed);
-        let Some(spu) = &worker.spu else { return };
-        // Stopping via RunCntl can block in RPCS3 while the SPE waits on rdch.
-        // Wake it with a reserved token and let the kernel stop itself.
-        if spu.is_running() {
-            try_send(spu, 0);
-            let start = Instant::now();
-            while spu.is_running() {
-                if start.elapsed() >= SHUTDOWN_TIMEOUT {
-                    // Leave the handle and DMA storage intact until process exit.
-                    tracing::warn!("SPE did not stop before shutdown");
-                    return;
-                }
-                std::hint::spin_loop();
-            }
-        }
-        worker.spu = None;
+        Mailbox::shutdown(&mut worker.mailbox);
     }
 }
 

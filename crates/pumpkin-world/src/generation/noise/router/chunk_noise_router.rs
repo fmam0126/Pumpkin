@@ -159,7 +159,7 @@ impl ChunkNoiseDensityFunction<'_> {
 }
 
 macro_rules! sample_function {
-    ($name:ident, $volume_name:ident) => {
+    ($name:ident, $volume_name:ident $(, $timing:ident)?) => {
         #[inline]
         pub fn $name(&mut self, pos: &Vector3<i32>) -> f32 {
             ChunkNoiseFunctionComponent::sample_from_stack(
@@ -170,11 +170,22 @@ macro_rules! sample_function {
 
         #[inline]
         pub fn $volume_name(&mut self, buffer: &mut [f32], volume: &DensityVolume) {
+            $(
+                #[cfg(target_vendor = "ps3")]
+                let $timing = std::time::Instant::now();
+            )?
             ChunkNoiseFunctionComponent::sample_volume_from_stack(
                 &mut self.component_stack[..=self.$name],
                 buffer,
                 volume,
             );
+            $(
+                #[cfg(target_vendor = "ps3")]
+                {
+                    let elapsed = $timing.elapsed();
+                    pumpkin_util::ps3_metrics::record_generation(|g| g.$timing.record(elapsed));
+                }
+            )?
         }
     };
 }
@@ -203,10 +214,10 @@ impl ChunkNoiseRouter<'_> {
     sample_function!(lava_noise, lava_noise_volume);
     sample_function!(erosion, erosion_volume);
     sample_function!(depth, depth_volume);
-    sample_function!(final_density, final_density_volume);
-    sample_function!(vein_toggle, vein_toggle_volume);
-    sample_function!(vein_ridged, vein_ridged_volume);
-    sample_function!(vein_gap, vein_gap_volume);
+    sample_function!(final_density, final_density_volume, density);
+    sample_function!(vein_toggle, vein_toggle_volume, veins);
+    sample_function!(vein_ridged, vein_ridged_volume, veins);
+    sample_function!(vein_gap, vein_gap_volume, veins);
 }
 
 fn generate_chunk_stack<'a>(
@@ -282,9 +293,9 @@ pub struct ChunkVeinRouter<'a> {
 }
 
 impl ChunkVeinRouter<'_> {
-    sample_function!(vein_toggle, vein_toggle_volume);
-    sample_function!(vein_ridged, vein_ridged_volume);
-    sample_function!(vein_gap, vein_gap_volume);
+    sample_function!(vein_toggle, vein_toggle_volume, veins);
+    sample_function!(vein_ridged, vein_ridged_volume, veins);
+    sample_function!(vein_gap, vein_gap_volume, veins);
 }
 
 impl<'a> ChunkVeinRouter<'a> {

@@ -1,0 +1,362 @@
+//! Asynchronous Z-slab interpolation. The generation thread fills the other
+//! cells before collecting any replies. Only it writes to Pumpkin's buffers.
+
+mod layout;
+
+use crate::mailbox::{Mailbox, STARTUP_TIMEOUT};
+use layout::{CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, WIDTH};
+use ps3::spu::{self, DmaBuf};
+use pumpkin_world::generation::noise::router::{
+    chunk_density_function::spe::{Fill, INTERPOLATE},
+    density_volume::DensityVolume,
+};
+use std::{
+    cell::UnsafeCell,
+    error::Error,
+    fs::File,
+    io::{ErrorKind, Read},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const KERNEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/density.spu"));
+const LANES: usize = 2;
+const SLABS: usize = WIDTH / CELL_XZ;
+// Only determines when to retire a stuck worker. No generation thread waits for it.
+const STALLED: Duration = Duration::from_millis(100);
+const _: () = assert!(KERNEL.len() <= 0x1000 && LANES < SLABS);
+
+struct Lane {
+    mailbox: Option<Mailbox>,
+    active: bool,
+    checked: bool,
+    verify: bool,
+    late_since: Option<Instant>,
+    input: DmaBuf<[f32; INPUT_FLOATS]>,
+    output: DmaBuf<UnsafeCell<[f32; OUTPUT_FLOATS]>>,
+}
+
+// A disabled lane retains its buffers through process exit. In particular no
+// outstanding DMA can target the stack or a returned density buffer.
+static QUEUE: [Mutex<Lane>; LANES] = [const {
+    Mutex::new(Lane {
+        mailbox: None,
+        active: false,
+        checked: false,
+        verify: false,
+        late_since: None,
+        input: DmaBuf::new([0.0; INPUT_FLOATS]),
+        output: DmaBuf::new(UnsafeCell::new([0.0; OUTPUT_FLOATS])),
+    })
+}; LANES];
+
+struct Totals {
+    active: u32,
+    completed: u64,
+    ready: u64,
+    checked: u64,
+    used_values: u64,
+    checked_values: u64,
+    late: u64,
+    failures: u32,
+}
+
+static TOTALS: spin::Mutex<Totals> = spin::Mutex::new(Totals {
+    active: 0,
+    completed: 0,
+    ready: 0,
+    checked: 0,
+    used_values: 0,
+    checked_values: 0,
+    late: 0,
+    failures: 0,
+});
+
+impl Lane {
+    fn initialize(&mut self, verify: bool) -> Result<(), Box<dyn Error>> {
+        self.mailbox = Some(Mailbox::start(
+            KERNEL,
+            self.input.ea(),
+            self.output.ea_mut(),
+        )?);
+        // All values are in the same binade. A half-ULP vertical step
+        // rounds the first odd significand up, then stays on that even value.
+        let base = |x: usize, z: usize| (64.0_f32 + (2 * x + 4 * z) as f32).to_bits();
+        for z in 0..2 {
+            for x in 0..GRID_X {
+                let i = (z * GRID_X + x) * 2;
+                let bits = base(x * CELL_XZ, z * CELL_XZ);
+                self.input[i] = f32::from_bits(bits + 1);
+                self.input[i + 1] = f32::from_bits(bits + 5);
+            }
+        }
+        let output = self.test_slab()?;
+        for z in 0..CELL_XZ {
+            for x in 0..WIDTH {
+                for y in 0..CELL_Y {
+                    let bits = base(x, z) + if y == 0 { 1 } else { 2 };
+                    if output[(z * WIDTH + x) * CELL_Y + y].to_bits() != bits {
+                        return Err("density rounding or layout check failed".into());
+                    }
+                }
+            }
+        }
+        // Negative slopes in all three directions preserve -0.0 at the origin.
+        self.input.fill(-1.0);
+        self.input[0] = -0.0;
+        if self.test_slab()?[0].to_bits() != (-0.0_f32).to_bits() {
+            return Err("density signed zero check failed".into());
+        }
+        self.verify = verify;
+        self.active = true;
+        Ok(())
+    }
+
+    fn test_slab(&mut self) -> Result<&[f32; OUTPUT_FLOATS], &'static str> {
+        let mailbox = self.mailbox.as_mut().ok_or("missing mailbox")?;
+        if !mailbox.submit(1) {
+            return Err("startup mailbox unavailable");
+        }
+        mailbox.collect(STARTUP_TIMEOUT)?;
+        // SAFETY: the matching reply follows all DMA writes. The lane stays
+        // exclusively borrowed until the comparison finishes.
+        Ok(unsafe { &*self.output.get() })
+    }
+
+    fn poll(&self) -> Result<bool, &'static str> {
+        self.mailbox
+            .as_ref()
+            .ok_or("missing mailbox")?
+            .try_collect()
+    }
+
+    fn available(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        // A late job has already been recomputed. Drain its exact token before
+        // either DMA buffer can be reused, even on a different Rayon thread.
+        if let Some(since) = self.late_since {
+            match self.poll() {
+                Ok(true) => self.late_since = None,
+                Ok(false) if since.elapsed() < STALLED => return false,
+                Ok(false) => self.disable("stalled"),
+                Err(reason) => self.disable(reason),
+            }
+        }
+        self.active
+    }
+
+    fn disable(&mut self, reason: &str) {
+        self.active = false;
+        {
+            let mut totals = TOTALS.lock();
+            totals.active -= 1;
+            totals.failures += 1;
+        }
+        tracing::warn!("SPE density {reason}, disabling worker");
+    }
+
+    fn submit(&mut self, cells: u8, corners: &[f32]) -> bool {
+        self.input[..corners.len()].copy_from_slice(corners);
+        if self.mailbox.as_mut().is_some_and(|m| m.submit(cells)) {
+            true
+        } else {
+            self.disable("mailbox unavailable");
+            false
+        }
+    }
+
+    fn finish(&mut self, slab: usize, size: usize, buffer: &mut [f32], fill: &Fill<'_>) {
+        let first = self.poll();
+        let ready = first == Ok(true);
+        let check = !self.checked || self.verify || !ready;
+        if check {
+            fill(buffer, slab..slab + 1);
+        }
+        // Race a late SPE against the PPU's own computation, never spin on it.
+        match first.and_then(|done| if done { Ok(true) } else { self.poll() }) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.late_since = Some(Instant::now());
+                TOTALS.lock().late += 1;
+                return;
+            }
+            Err(reason) => {
+                self.disable(reason);
+                return;
+            }
+        }
+        // SAFETY: the matching reply completed all PUTs. The lane lock
+        // excludes another submit while we check or copy the slab.
+        let output = unsafe { &*self.output.get() };
+        let target = &mut buffer[slab * size..(slab + 1) * size];
+        if check {
+            if let Some(i) = target
+                .iter()
+                .zip(output)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                tracing::warn!(
+                    "SPE density mismatch at {i}: PPU {:08x}, SPE {:08x}",
+                    target[i].to_bits(),
+                    output[i].to_bits()
+                );
+                self.disable("check failed");
+                return;
+            }
+            self.checked = true;
+        } else {
+            target.copy_from_slice(&output[..size]);
+        }
+        let mut totals = TOTALS.lock();
+        totals.completed += 1;
+        totals.ready += u64::from(ready);
+        if check {
+            totals.checked += 1;
+            totals.checked_values += size as u64;
+        } else {
+            totals.used_values += size as u64;
+        }
+    }
+}
+
+fn interpolate(
+    volume: &DensityVolume,
+    grid: &DensityVolume,
+    corners: &[f32],
+    buffer: &mut [f32],
+    fill: &Fill<'_>,
+) -> bool {
+    let height = volume.size_y;
+    if volume.size_x != WIDTH
+        || volume.size_z != WIDTH
+        || !volume.is_block_step()
+        || !height.is_multiple_of(CELL_Y)
+        || !(CELL_Y..=MAX_CELLS_Y * CELL_Y).contains(&height)
+        || grid.size_x != GRID_X
+        || grid.size_z != GRID_X
+        || grid.size_y != height / CELL_Y + 1
+        || grid.step_block_x != CELL_XZ as i32
+        || grid.step_block_z != CELL_XZ as i32
+        || grid.step_block_y != CELL_Y as i32
+        || grid.min_block_x != volume.min_block_x
+        || grid.min_block_y != volume.min_block_y
+        || grid.min_block_z != volume.min_block_z
+    {
+        return false;
+    }
+
+    let plane = GRID_X * grid.size_y;
+    let mut jobs = [const { None }; LANES];
+    let mut pending = 0;
+    for slot in &QUEUE {
+        let Ok(mut lane) = slot.try_lock() else {
+            continue;
+        };
+        if !lane.available() {
+            continue;
+        }
+        let input = &corners[pending * plane..(pending + 2) * plane];
+        // Stay clear of single-precision underflow/overflow in the conversions.
+        // Real density values are well inside these bounds.
+        if !input
+            .iter()
+            .all(|v| *v == 0.0 || (1e-20..=1e20).contains(&v.abs()))
+        {
+            break;
+        }
+        if lane.submit((height / CELL_Y) as u8, input) {
+            jobs[pending] = Some(lane);
+            pending += 1;
+        }
+    }
+    if pending == 0 {
+        return false;
+    }
+    fill(buffer, pending..SLABS);
+    for (slab, mut lane) in jobs.into_iter().flatten().enumerate() {
+        lane.finish(slab, WIDTH * CELL_XZ * height, buffer, fill);
+    }
+    true
+}
+
+fn mode() -> Result<(usize, bool), Box<dyn Error>> {
+    let mut text = String::new();
+    match File::open("density-mode.txt") {
+        Ok(file) => file.take(16).read_to_string(&mut text)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((LANES, false)),
+        Err(e) => return Err(e.into()),
+    };
+    match text.trim() {
+        "0" => Ok((0, false)),
+        "1" => Ok((1, false)),
+        "2" => Ok((2, false)),
+        "verify" => Ok((LANES, true)),
+        _ => Err("invalid density-mode.txt".into()),
+    }
+}
+
+fn initialize() -> Result<(), Box<dyn Error>> {
+    let (count, verify) = mode()?;
+    if count == 0 {
+        tracing::info!("SPE density disabled for PPU control");
+        return Ok(());
+    }
+    spu::initialize(6, count as u32).map_err(|e| e.to_string())?;
+    for slot in &QUEUE[..count] {
+        let mut lane = slot.lock().unwrap_or_else(|e| e.into_inner());
+        match lane.initialize(verify) {
+            Ok(()) => TOTALS.lock().active += 1,
+            Err(e) => {
+                TOTALS.lock().failures += 1;
+                tracing::warn!("SPE density lane unavailable ({e})");
+            }
+        }
+    }
+    let active = TOTALS.lock().active;
+    if active == 0 {
+        return Err("no usable lanes".into());
+    }
+    INTERPOLATE
+        .set(interpolate)
+        .map_err(|_| "already installed")?;
+    tracing::info!("SPE density ready, {active} workers, verify all = {verify}");
+    Ok(())
+}
+
+pub struct Session;
+
+pub fn start() -> Session {
+    if let Err(e) = initialize() {
+        tracing::warn!("SPE density unavailable ({e}), using the PPU");
+    }
+    Session
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for slot in &QUEUE {
+            let mut lane = slot.lock().unwrap_or_else(|e| e.into_inner());
+            lane.active = false;
+            Mailbox::shutdown(&mut lane.mailbox);
+        }
+    }
+}
+
+pub fn status() -> String {
+    let Totals {
+        active,
+        completed,
+        ready,
+        checked,
+        used_values,
+        checked_values,
+        late,
+        failures,
+    } = *TOTALS.lock();
+    format!(
+        "SPE  {active} workers | {completed} slabs {ready} ready {checked} checked\n\
+         SPE  {used_values} used {checked_values} checked | {late} late {failures} failed\n"
+    )
+}

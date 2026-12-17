@@ -1,4 +1,5 @@
 use pumpkin_util::math::{block_box::BlockBox, lerp, vector3::Vector3};
+use std::ops::Range;
 
 use super::{
     chunk_noise_router::{ChunkNoiseFunctionComponent, MutableChunkNoiseFunctionComponentImpl},
@@ -113,6 +114,17 @@ impl MutableChunkNoiseFunctionComponentImpl for Cache {
     }
 }
 
+#[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
+pub mod spe {
+    use super::{DensityVolume, Range};
+
+    pub type Fill<'a> = dyn Fn(&mut [f32], Range<usize>) + 'a;
+    type Interpolate = fn(&DensityVolume, &DensityVolume, &[f32], &mut [f32], &Fill<'_>) -> bool;
+
+    /// The PS3 runtime may handle a whole volume, using the same CPU loop for any remaining cells.
+    pub static INTERPOLATE: std::sync::OnceLock<Interpolate> = std::sync::OnceLock::new();
+}
+
 pub struct Interpolated {
     pub(crate) input_index: usize,
     cell_size_xz: i32,
@@ -194,7 +206,42 @@ impl Interpolated {
 
         #[cfg(target_vendor = "ps3")]
         let started = std::time::Instant::now();
-        for cell_z in 0..cell_count_z {
+        let fill = |buffer: &mut [f32], range| {
+            self.fill_cells(
+                buffer,
+                volume,
+                &cell_volume,
+                &corners,
+                [cell_count_x, cell_count_y],
+                range,
+            );
+        };
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
+        let handled = spe::INTERPOLATE
+            .get()
+            .is_some_and(|run| run(volume, &cell_volume, &corners, buffer, &fill));
+        #[cfg(not(all(target_vendor = "ps3", feature = "ps3-density")))]
+        let handled = false;
+        if !handled {
+            fill(buffer, 0..cell_count_z);
+        }
+        #[cfg(target_vendor = "ps3")]
+        {
+            let elapsed = started.elapsed();
+            pumpkin_util::ps3_metrics::record_generation(|g| g.interpolation.record(elapsed));
+        }
+    }
+
+    fn fill_cells(
+        &self,
+        buffer: &mut [f32],
+        volume: &DensityVolume,
+        cell_volume: &DensityVolume,
+        corners: &[f32],
+        [cell_count_x, cell_count_y]: [usize; 2],
+        cells_z: Range<usize>,
+    ) {
+        for cell_z in cells_z {
             let next_z = (cell_z + 1).min(cell_volume.size_z - 1);
             for cell_x in 0..cell_count_x {
                 let next_x = (cell_x + 1).min(cell_volume.size_x - 1);
@@ -206,7 +253,7 @@ impl Interpolated {
                     self.fill_cell(
                         buffer,
                         volume,
-                        &cell_volume,
+                        cell_volume,
                         [cell_x, cell_y, cell_z],
                         [
                             corner(cell_x, cell_y, cell_z),
@@ -221,11 +268,6 @@ impl Interpolated {
                     );
                 }
             }
-        }
-        #[cfg(target_vendor = "ps3")]
-        {
-            let elapsed = started.elapsed();
-            pumpkin_util::ps3_metrics::record_generation(|g| g.interpolation.record(elapsed));
         }
     }
 

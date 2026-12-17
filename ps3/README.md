@@ -105,7 +105,67 @@ The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
 executable size. The desktop profile is unchanged.
 
-### Optional SPE experiment
+### Optional SPE terrain experiment
+
+Build and package **Pumpkin - Density Test** (01.05, `PMDN32604`) separately.
+The build tools are listed below.
+
+```sh
+python ps3/build.py --density
+python3 ps3/package.py --density
+```
+
+Boot `ps3/dist/density/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/density/Pumpkin-Density.pkg` on custom firmware. This version uses
+`/dev_hdd0/data/PUMPKNDEN` for its own configuration and saves. The same
+offline LAN defaults apply. The normal server and the 01.04 palette test
+keep their own worlds.
+
+While the server is stopped, put one value in `density-mode.txt` in
+`PUMPKNDEN` and restart. Plain ASCII digits work in multiMAN.
+
+| Value | Terrain interpolation |
+| --- | --- |
+| `0` | PPU control in the same executable |
+| `1` | Up to one raw SPE |
+| `2` or no file | Up to two raw SPEs |
+| `verify` | Run two SPEs, compare every on-time output bit for bit and keep the PPU result |
+
+The PPU evaluates the corner samples. For an aligned, full-width 16×16
+volume with 4×8×4 cells and at most 512 blocks of height, each free SPE
+can interpolate a four-block slice along Z. The generation thread fills
+the remaining slices while those jobs run. Each SPE has private DMA
+buffers and one outstanding job. Busy workers, partial volumes and
+unsupported inputs leave the corresponding work on the PPU.
+
+Each worker tests rounding and layout before startup and checks its first
+completed terrain job against Pumpkin's PPU loop. A missing reply at
+collection triggers immediate PPU calculation. If the reply arrives during
+that calculation it is checked too. Otherwise the worker's buffers stay
+reserved until the outstanding reply is drained. A wrong reply, mismatch
+or persistent stall disables that worker. Noise sampling at the corners,
+block placement, lighting, chunk scheduling and encoding stay on the PPU.
+
+Both **SPE** rows are cumulative. The first shows active workers, completed
+slices (`slabs`), replies available on the first poll (`ready`) and completed
+slices compared on the PPU (`checked`). The second counts individual density
+values used directly or checked, then discarded late jobs and worker
+failures. Startup test values are excluded. In `verify` mode expect zero
+`used`, matching slab and check counts, and zero failures. In normal SPE
+mode `used` should increase while exploring new terrain.
+
+For a hardware comparison, start with a disposable world in `verify` mode.
+Join and cross several chunk boundaries. Quit through the PS menu and
+check that the saved position survives a restart. Back up the stopped
+test server and restore the same starting copy before each timed run.
+Alternate `0`, `1` and `2` with the same seed, route and client. Record the
+display during login, 30 seconds standing still and a walk into fresh
+chunks. Compare tick times, free memory, `interp` time per job and how
+long it takes the terrain to appear. Keep the validation run separate
+because it duplicates work. RPCS3 timing cannot predict a physical PS3's
+speedup.
+
+### Optional SPE palette experiment
 
 The normal build stays on the PPU. To try the experimental encoder with
 the tools below, run both commands with `--spe`.

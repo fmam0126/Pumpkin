@@ -22,7 +22,7 @@ const FONT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const WIDTH: usize = get_raster_width(FONT, HEIGHT);
 const ROW_HEIGHT: usize = HEIGHT.val() + 3;
-const STATUS_ROWS: usize = 6 + cfg!(feature = "spe") as usize;
+const WIDE_COLUMNS: usize = 96;
 const MARGIN: usize = 24;
 const IO_BYTES: usize = 1024 * 1024;
 const COMMAND_BYTES: u32 = 64 * 1024;
@@ -101,8 +101,17 @@ pub struct Display {
     context: Context,
     swapchain: Swapchain,
     last_drawn: [u64; 2],
+    cols: usize,
     status: String,
     status_buffers_left: u8,
+}
+
+fn status_rows(cols: usize) -> usize {
+    // In SD modes the two pairs on each timing row need separate lines.
+    let timings = if cols < WIDE_COLUMNS { 6 } else { 3 };
+    3 + timings
+        + cfg!(any(feature = "spe", feature = "density")) as usize
+        + cfg!(feature = "density") as usize
 }
 
 impl Display {
@@ -124,13 +133,14 @@ impl Display {
             .resolution();
         let cols = (size.width as usize).saturating_sub(2 * MARGIN) / WIDTH;
         let rows = (size.height as usize).saturating_sub(2 * MARGIN) / ROW_HEIGHT;
-        if rows <= STATUS_ROWS || cols == 0 {
+        let header = status_rows(cols);
+        if rows <= header || cols == 0 {
             return Err(Error::InvalidArgument);
         }
         LOG.set(Mutex::new(Log {
-            lines: VecDeque::with_capacity(rows - STATUS_ROWS),
+            lines: VecDeque::with_capacity(rows - header),
             cols,
-            rows: rows - STATUS_ROWS,
+            rows: rows - header,
             escape: false,
             generation: 1,
         }))
@@ -145,6 +155,7 @@ impl Display {
             context,
             swapchain,
             last_drawn: [0; 2],
+            cols,
             status: String::new(),
             status_buffers_left: 0,
         })
@@ -152,8 +163,8 @@ impl Display {
 
     pub fn present(&mut self) -> Result<(), Error> {
         if let Some(sample) = take_sample() {
-            self.status = format_status(&sample);
-            #[cfg(feature = "spe")]
+            self.status = format_status(&sample, self.cols);
+            #[cfg(any(feature = "spe", feature = "density"))]
             self.status.push_str(&crate::spe::status());
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
@@ -168,7 +179,7 @@ impl Display {
         self.last_drawn[0] = log.generation;
         drop(log);
         if lines.is_some() || self.status_buffers_left > 0 {
-            draw(back, &self.status, lines.as_ref());
+            draw(back, self.cols, &self.status, lines.as_ref());
             self.status_buffers_left = self.status_buffers_left.saturating_sub(1);
         }
         // No CPU writes to this buffer until the following flip releases it.
@@ -184,7 +195,7 @@ impl Display {
     }
 }
 
-fn format_status(sample: &Sample) -> String {
+fn format_status(sample: &Sample, cols: usize) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     let g = &sample.generation;
@@ -197,13 +208,18 @@ fn format_status(sample: &Sample) -> String {
         Some(avg) => format!("avg {:.1} max {:.1} ms", ms(avg), ms(sample.max_tick)),
         None => "no completed ticks".into(),
     };
+    let (gen_split, dens_split) = if cols < WIDE_COLUMNS {
+        ("\nGEN  jobs/ms  ", "\nDENS jobs/ms  ")
+    } else {
+        ("  ", "  ")
+    };
     format!(
         "TICK {}/{:.2}s {:.2} TPS {timings}\n\
          MEM  heap {:.1}/{:.1} MiB | free {free}\n\
          GEN  {} stages {:.1} ms | ENC {} chunks {:.1} ms\n\
-         GEN  jobs/ms  structs {}  biomes {}  noise {}  surface {}\n\
-         GEN  jobs/ms  carvers {}  features {}  light {}  other {}\n\
-         DENS jobs/ms  final {}  veins {}  interp {}  blocks {}\n",
+         GEN  jobs/ms  structs {}  biomes {}{gen_split}noise {}  surface {}\n\
+         GEN  jobs/ms  carvers {}  features {}{gen_split}light {}  other {}\n\
+         DENS jobs/ms  final {}  veins {}{dens_split}interp {}  blocks {}\n",
         sample.ticks,
         sample.elapsed.as_secs_f64(),
         sample.tps(),
@@ -228,7 +244,7 @@ fn format_status(sample: &Sample) -> String {
     )
 }
 
-fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
+fn draw(back: &Framebuffer, cols: usize, status: &str, lines: Option<&VecDeque<String>>) {
     let pitch = back.pitch() as usize / size_of::<u32>();
     let storage = back.storage();
     // Only the boot thread writes the unsubmitted, 64-byte-aligned back buffer.
@@ -239,17 +255,14 @@ fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
         )
     };
     // A new sample alone only needs to clear and repaint the header rows.
+    let rows = status_rows(cols);
     let clear = if lines.is_some() {
         pixels.len()
     } else {
-        (MARGIN + STATUS_ROWS * ROW_HEIGHT) * pitch
+        (MARGIN + rows * ROW_HEIGHT) * pitch
     };
     pixels[..clear].fill(0);
-    let cols = (back.resolution().width as usize - 2 * MARGIN) / WIDTH;
-    let header = status
-        .lines()
-        .chain(std::iter::repeat(""))
-        .take(STATUS_ROWS);
+    let header = status.lines().chain(std::iter::repeat("")).take(rows);
     let body = lines.into_iter().flatten().map(String::as_str);
     for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {

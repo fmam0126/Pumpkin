@@ -1,8 +1,11 @@
 //! Start Pumpkin with the PS3 screen as its tracing sink.
 
 mod console;
+#[cfg(any(feature = "spe", feature = "density"))]
+mod mailbox;
 mod platform;
-#[cfg(feature = "spe")]
+#[cfg(any(feature = "spe", feature = "density"))]
+#[cfg_attr(feature = "density", path = "density/mod.rs")]
 mod spe;
 
 use console::{ConsoleOutput, Display};
@@ -85,8 +88,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
             address.port()
         );
     }
-    #[cfg(feature = "spe")]
-    let _encoder = spe::start();
+    #[cfg(any(feature = "spe", feature = "density"))]
+    let _spe = spe::start();
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build_global()?;

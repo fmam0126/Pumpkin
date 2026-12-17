@@ -15,11 +15,19 @@ TOOLS = Path(os.environ.get("PS3DEV", "/usr/local/ps3dev")) / "bin"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--spe", action="store_true", help="Package the separate SPE test build")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--spe", action="store_true", help="Package the SPE palette test")
+    experiment.add_argument("--density", action="store_true", help="Package the SPE terrain test")
     args = parser.parse_args()
-    dist = DIST / "spe" if args.spe else DIST
-    title_id = "PMSE32604" if args.spe else "PMPK32604"
-    title = "Pumpkin - SPE Test" if args.spe else "Pumpkin - LAN Server"
+    if args.density:
+        dist, title_id, version = DIST / "density", "PMDN32604", "01.05"
+        title, filename = "Pumpkin - Density Test", "Pumpkin-Density.pkg"
+    elif args.spe:
+        dist, title_id, version = DIST / "spe", "PMSE32604", "01.04"
+        title, filename = "Pumpkin - SPE Test", "Pumpkin-SPE.pkg"
+    else:
+        dist, title_id, version = DIST, "PMPK32604", "01.03"
+        title, filename = "Pumpkin - LAN Server", "Pumpkin-LAN.pkg"
     content_id = f"UP0001-{title_id}_00-PUMPKINPS3000001"
     elf = dist / "EBOOT.ELF"
     if not elf.is_file():
@@ -34,7 +42,7 @@ def main():
         files.mkdir(parents=True)
         shutil.copyfile(TOOLS / "ICON0.PNG", root / "ICON0.PNG")
         sfo = ET.parse(TOOLS / "sfo.xml")
-        sfo.find("value[@name='APP_VER']").text = "01.04" if args.spe else "01.03"
+        sfo.find("value[@name='APP_VER']").text = version
         sfo.write(work / "sfo.xml", encoding="utf-8", xml_declaration=True)
         subprocess.run(
             [
@@ -51,7 +59,7 @@ def main():
 
         # CFW accepts the native homebrew PKG. package_finalize changes the
         # format flag without regenerating the corresponding header digest.
-        package = work / ("Pumpkin-SPE.pkg" if args.spe else "Pumpkin-LAN.pkg")
+        package = work / filename
         subprocess.run(
             [TOOLS / "pkg", "--contentid", content_id, str(root) + os.sep, package],
             check=True,
