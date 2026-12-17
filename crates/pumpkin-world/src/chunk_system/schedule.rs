@@ -1866,7 +1866,24 @@ impl GenerationSchedule {
                                 pos, cache, stage, &level,
                             );
                             #[cfg(target_vendor = "ps3")]
-                            pumpkin_util::ps3_metrics::record_generation(started.elapsed());
+                            {
+                                let elapsed = started.elapsed();
+                                pumpkin_util::ps3_metrics::record_generation(|g| {
+                                    g.total.record(elapsed);
+                                    match stage {
+                                        StagedChunkEnum::StructureStart
+                                        | StagedChunkEnum::StructureReferences => &mut g.structures,
+                                        StagedChunkEnum::Biomes => &mut g.biomes,
+                                        StagedChunkEnum::Noise => &mut g.noise,
+                                        StagedChunkEnum::Surface => &mut g.surface,
+                                        StagedChunkEnum::Carvers => &mut g.carvers,
+                                        StagedChunkEnum::Features => &mut g.features,
+                                        StagedChunkEnum::Lighting => &mut g.lighting,
+                                        _ => &mut g.other,
+                                    }
+                                    .record(elapsed);
+                                });
+                            }
                             let _ = send_chunk.send((pos, result));
                         });
                     }

@@ -51,7 +51,7 @@ Latin. Unsupported characters appear as `?`.
 
 ### Read the performance display
 
-Three rows above the log refresh about every five seconds. The same samples
+The status rows above the log refresh about every five seconds. The same samples
 go to the local TTY. They stay on the console or in RPCS3's `TTY.log`.
 
 - **TICK** shows completed ticks, elapsed seconds, ticks per second (TPS)
@@ -67,6 +67,13 @@ go to the local TTY. They stay on the console or in RPCS3's `TTY.log`.
   Java chunk encoding batches, including cache hits, and sums the time
   spent preparing those batches. Both report milliseconds in the window
   where the job finishes. Network delivery time is separate.
+- The next two **GEN** rows break that total down by stage. Each pair is
+  the number of jobs followed by total milliseconds. Structures include
+  starts and references. Other includes spawning and finalization.
+- **DENS** measures final density sampling, ore vein sampling, interpolation
+  and block placement. These timings overlap the stage totals. Interpolation
+  is part of sampling. Inner work can finish in an earlier window than the
+  stage that contains it.
 
 To compare builds, use the same seed, client and settings. Record the
 display during login, while standing still and while exploring new terrain.

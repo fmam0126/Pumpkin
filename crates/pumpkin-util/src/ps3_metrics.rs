@@ -1,7 +1,7 @@
 //! Local, bounded counters for the PS3 console. Only completed work enters a sample.
 
 use std::{
-    mem,
+    fmt, mem,
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -10,13 +10,50 @@ const INTERVAL: Duration = Duration::from_secs(5);
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
 #[derive(Default)]
+pub struct Timing {
+    pub count: u32,
+    pub elapsed: Duration,
+}
+
+impl Timing {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count += 1;
+        self.elapsed += elapsed;
+    }
+}
+
+impl fmt::Display for Timing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = self.elapsed.as_secs_f64() * 1000.0;
+        write!(f, "{}/{ms:.1}", self.count)
+    }
+}
+
+#[derive(Default)]
+pub struct Generation {
+    pub total: Timing,
+    pub structures: Timing,
+    pub biomes: Timing,
+    pub noise: Timing,
+    pub surface: Timing,
+    pub carvers: Timing,
+    pub features: Timing,
+    pub lighting: Timing,
+    pub other: Timing,
+    // Nested timings. Interpolation is part of density and vein sampling.
+    pub density: Timing,
+    pub veins: Timing,
+    pub interpolation: Timing,
+    pub placement: Timing,
+}
+
+#[derive(Default)]
 pub struct Sample {
     pub elapsed: Duration,
     pub ticks: u32,
     tick_time: Duration,
     pub max_tick: Duration,
-    pub stages: u32,
-    pub generation_time: Duration,
+    pub generation: Generation,
     pub chunks: usize,
     pub encoding_time: Duration,
 }
@@ -74,10 +111,9 @@ pub fn record_tick(duration: Duration) {
     }
 }
 
-pub fn record_generation(duration: Duration) {
+pub fn record_generation(update: impl FnOnce(&mut Generation)) {
     if let Some(window) = window().as_mut() {
-        window.sample.stages += 1;
-        window.sample.generation_time += duration;
+        update(&mut window.sample.generation);
     }
 }
 

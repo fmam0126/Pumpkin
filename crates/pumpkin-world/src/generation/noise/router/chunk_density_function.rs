@@ -192,6 +192,8 @@ impl Interpolated {
             &cell_volume,
         );
 
+        #[cfg(target_vendor = "ps3")]
+        let started = std::time::Instant::now();
         for cell_z in 0..cell_count_z {
             let next_z = (cell_z + 1).min(cell_volume.size_z - 1);
             for cell_x in 0..cell_count_x {
@@ -219,6 +221,11 @@ impl Interpolated {
                     );
                 }
             }
+        }
+        #[cfg(target_vendor = "ps3")]
+        {
+            let elapsed = started.elapsed();
+            pumpkin_util::ps3_metrics::record_generation(|g| g.interpolation.record(elapsed));
         }
     }
 

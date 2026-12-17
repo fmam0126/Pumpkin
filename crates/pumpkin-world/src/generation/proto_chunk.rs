@@ -1571,6 +1571,8 @@ impl ProtoChunk {
     ) {
         let volume = *noise_sampler.volume();
         let densities = noise_sampler.sample_density();
+        #[cfg(target_vendor = "ps3")]
+        let placement = std::time::Instant::now();
 
         for z in 0..volume.size_z {
             let block_z = volume.block_z(z);
@@ -1594,6 +1596,11 @@ impl ProtoChunk {
                     }
                 }
             }
+        }
+        #[cfg(target_vendor = "ps3")]
+        {
+            let elapsed = placement.elapsed();
+            pumpkin_util::ps3_metrics::record_generation(|g| g.placement.record(elapsed));
         }
     }
 

@@ -22,7 +22,7 @@ const FONT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const WIDTH: usize = get_raster_width(FONT, HEIGHT);
 const ROW_HEIGHT: usize = HEIGHT.val() + 3;
-const STATUS_ROWS: usize = 3 + cfg!(feature = "spe") as usize;
+const STATUS_ROWS: usize = 6 + cfg!(feature = "spe") as usize;
 const MARGIN: usize = 24;
 const IO_BYTES: usize = 1024 * 1024;
 const COMMAND_BYTES: u32 = 64 * 1024;
@@ -187,6 +187,7 @@ impl Display {
 fn format_status(sample: &Sample) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    let g = &sample.generation;
     let heap = ps3::get_heap_stats();
     // The SDK wrapper allocates the two-word output buffer on the stack.
     let free = unsafe { syscalls::sys_memory_get_user_memory_size() }
@@ -199,16 +200,31 @@ fn format_status(sample: &Sample) -> String {
     format!(
         "TICK {}/{:.2}s {:.2} TPS {timings}\n\
          MEM  heap {:.1}/{:.1} MiB | free {free}\n\
-         GEN  {} stages {:.1} ms | ENC {} chunks {:.1} ms\n",
+         GEN  {} stages {:.1} ms | ENC {} chunks {:.1} ms\n\
+         GEN  jobs/ms  structs {}  biomes {}  noise {}  surface {}\n\
+         GEN  jobs/ms  carvers {}  features {}  light {}  other {}\n\
+         DENS jobs/ms  final {}  veins {}  interp {}  blocks {}\n",
         sample.ticks,
         sample.elapsed.as_secs_f64(),
         sample.tps(),
         heap.active_bytes as f64 / MIB,
         heap.claimed_bytes as f64 / MIB,
-        sample.stages,
-        ms(sample.generation_time),
+        g.total.count,
+        ms(g.total.elapsed),
         sample.chunks,
         ms(sample.encoding_time),
+        g.structures,
+        g.biomes,
+        g.noise,
+        g.surface,
+        g.carvers,
+        g.features,
+        g.lighting,
+        g.other,
+        g.density,
+        g.veins,
+        g.interpolation,
+        g.placement,
     )
 }
 
@@ -237,7 +253,7 @@ fn draw(back: &Framebuffer, status: &str, lines: Option<&VecDeque<String>>) {
     let body = lines.into_iter().flatten().map(String::as_str);
     for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {
-            Some("TICK" | "MEM" | "GEN" | "SPE") => [109, 200, 255],
+            Some("TICK" | "MEM" | "GEN" | "DENS" | "SPE") => [109, 200, 255],
             Some("WARN") => [255, 193, 90],
             Some("ERROR") => [255, 105, 97],
             Some("INFO") => [105, 217, 163],
