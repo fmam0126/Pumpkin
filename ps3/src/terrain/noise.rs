@@ -1,11 +1,14 @@
-use super::{HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, SURFACE_STATS, TEMP_STATS, layout::*};
+use super::{
+    CAVE_STATS, HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, NoiseWorker, SURFACE_STATS,
+    TEMP_STATS, layout::*,
+};
 use pumpkin_util::noise::{
     perlin::{Noise, PerlinNoise, spe::GRADIENTS},
     volume::DensityVolume,
 };
 use pumpkin_world::generation::noise::{
     perlin::DoublePerlinNoiseSampler,
-    spe::{ClimateBatch, ClimateField, LimitFields, SIDE, SurfaceNoise},
+    spe::{CaveGrid, ClimateBatch, ClimateField, LimitFields, SIDE, SurfaceNoise},
 };
 
 // Byte offsets for SHUFB from [x, y, z, z-1] and its negation. Each Perlin
@@ -47,6 +50,13 @@ fn axis(out: &mut [u32], key: u32, relative: f32, alpha: f32) {
     ]);
 }
 
+fn normal_x(out: &mut [u32], noise: &PerlinNoise, position: f64) {
+    let (k, rel, alpha) = PerlinNoise::axis(position, noise.offset_x);
+    let p = noise.permutations();
+    let pair = u32::from_be_bytes([0, 0, p[(k & 255) as usize], p[((k + 1) & 255) as usize]]);
+    axis(out, pair, rel, alpha);
+}
+
 fn build_table(table: &mut [u32; PAGE], p: &[u8; PERM]) {
     for i in 0..PERM {
         let a = u32::from(p[i]);
@@ -76,6 +86,40 @@ impl Input {
         resident: false,
         flat_keys: [[0; PERM]; CACHE_PAGES],
     };
+
+    fn normal(
+        &mut self,
+        noise: &DoublePerlinNoiseSampler,
+        first: usize,
+        rows: usize,
+        columns: usize,
+        height: usize,
+    ) -> Option<u8> {
+        let layers = noise.normal().layers();
+        if layers.is_empty() || layers.len() > FLAT_LAYERS {
+            return None;
+        }
+        let keys = self.flat_keys.get_mut(first..first + layers.len())?;
+        let refresh = layers
+            .iter()
+            .zip(&*keys)
+            .any(|(layer, key)| layer.noise.permutations() != key);
+        if refresh {
+            for ((layer, key), table) in layers.iter().zip(keys).zip(&mut self.upload) {
+                *key = *layer.noise.permutations();
+                build_table(table, key);
+            }
+        }
+        self.coordinates[0][..4].copy_from_slice(&[
+            layers.len() as u32,
+            (FLAT_CACHE + first * PAGE * 4) as u32,
+            rows as u32 | ((height as u32 - 1) << ROW_BITS),
+            columns as u32,
+        ]);
+        let words = 4 + layers.len() * (Y + height * 4);
+        let command = if words * 4 > 16384 { WIDE_GRID } else { 0 };
+        Some(command | if refresh { REFRESH } else { 0 })
+    }
 }
 
 const _: () = assert!(std::mem::offset_of!(Input, upload) == NOISE_IN * 4);
@@ -134,31 +178,14 @@ impl Plane {
             Some(ClimateField::Humidity) => (2 * SHORT_STACK, SHORT_STACK),
             Some(ClimateField::Continentalness) => (3 * SHORT_STACK, FLAT_LAYERS),
         };
-        if layers.is_empty() || layers.len() > capacity {
+        if layers.len() > capacity {
             return None;
         }
-        let refresh = layers
-            .iter()
-            .zip(&input.flat_keys[first..])
-            .any(|(layer, key)| layer.noise.permutations() != key);
-        let (header, axes) = input.coordinates.as_flattened_mut().split_at_mut(4);
-        header.copy_from_slice(&[
-            layers.len() as u32,
-            (FLAT_CACHE + first * PAGE * 4) as u32,
-            ROWS as u32,
-            if self.field.is_some() { 1 } else { SIDE as u32 },
-        ]);
-        for (i, (layer, page)) in layers
-            .iter()
-            .zip(axes.as_chunks_mut::<FLAT_PAGE>().0)
-            .enumerate()
-        {
+        let columns = if self.field.is_some() { 1 } else { SIDE };
+        let command = input.normal(noise, first, ROWS, columns, 1)?;
+        let axes = &mut input.coordinates.as_flattened_mut()[4..];
+        for (layer, page) in layers.iter().zip(axes.as_chunks_mut::<FLAT_PAGE>().0) {
             let n = &layer.noise;
-            let p = n.permutations();
-            if refresh {
-                input.flat_keys[first + i] = *p;
-                build_table(&mut input.upload[i], p);
-            }
             page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
             let (y, rel, alpha) = PerlinNoise::axis(0.0, n.offset_y);
             axis(&mut page[Y..], y as u32, rel, alpha);
@@ -166,17 +193,14 @@ impl Plane {
                 .iter()
                 .enumerate()
             {
-                let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_x);
-                let pair =
-                    u32::from_be_bytes([0, 0, p[(k & 255) as usize], p[((k + 1) & 255) as usize]]);
-                axis(&mut page[X + x * 4..], pair, rel, alpha);
+                normal_x(&mut page[X + x * 4..], n, coordinate * layer.frequency);
             }
             for (z, &coordinate) in self.z[..ROWS].iter().enumerate() {
                 let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_z);
                 axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
             }
         }
-        Some(if refresh { REFRESH } else { 0 })
+        Some(command)
     }
 }
 
@@ -217,7 +241,7 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
     let Some(command) = plane.prepare(noise, &mut worker.input) else {
         return false;
     };
-    if !worker.submit_noise(command, meter) {
+    if !worker.submit_noise(command, meter, 0) {
         return false;
     }
     let fill = |values: &mut [f32], start: usize| {
@@ -278,7 +302,7 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
         }
         let command = prepare(job, &mut worker.input, i);
         worker
-            .submit_noise(command, &super::NOISE_STATS)
+            .submit_noise(command, &super::NOISE_STATS, 0)
             .then_some(worker)
     });
     main();
@@ -291,43 +315,148 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
         let Some(mut worker) = worker else {
             continue;
         };
-        // Work backwards while the SPE finishes. Each plane is independent,
-        // and the untouched prefix is still zero for add_to_volume.
-        let plane = GRID * volume.size_y;
-        let mut remaining = GRID;
-        while remaining > 1 && !worker.poll() && worker.active {
-            remaining -= 1;
-            let offset = remaining * plane;
-            fill(i, &mut target[offset..offset + plane], remaining, 1);
-        }
-        let end = remaining * plane;
-        if !worker.finish(|data, check| {
-            if check {
-                fill(i, &mut target[..end], 0, remaining);
-                if let Some(k) = target.iter().zip(data).position(|(a, b)| a.to_bits() != *b) {
-                    tracing::warn!(
-                        "SPE noise mismatch at {k}: PPU {:08x}, SPE {:08x}",
-                        target[k].to_bits(),
-                        data[k]
-                    );
+        finish_grid(
+            &mut worker,
+            target,
+            GRID * volume.size_y,
+            |dst, z, count| {
+                fill(i, dst, z, count);
+            },
+        );
+    }
+}
+
+fn finish_grid(
+    worker: &mut NoiseWorker,
+    target: &mut [f32],
+    plane: usize,
+    fill: impl Fn(&mut [f32], usize, usize),
+) {
+    let name = worker.meter.name;
+    // Work backwards while the SPE finishes. Each plane is independent,
+    // and the untouched prefix is still zero for add_to_volume.
+    let mut remaining = target.len() / plane;
+    while remaining > 1 && !worker.poll() && worker.active {
+        remaining -= 1;
+        let offset = remaining * plane;
+        fill(&mut target[offset..offset + plane], remaining, 1);
+    }
+    let end = remaining * plane;
+    if !worker.finish(|data, check| {
+        if check {
+            fill(&mut target[..end], 0, remaining);
+            if let Some(k) = target.iter().zip(data).position(|(a, b)| a.to_bits() != *b) {
+                tracing::warn!(
+                    "SPE {name} mismatch at {k}: PPU {:08x}, SPE {:08x}",
+                    target[k].to_bits(),
+                    data[k]
+                );
+                return None;
+            }
+            Some(target.len())
+        } else {
+            let target = &mut target[..end];
+            for (dst, &bits) in target.iter_mut().zip(data) {
+                *dst = f32::from_bits(bits);
+                if !dst.is_finite() {
+                    // add_to_volume accumulates, so discard the whole partial copy first.
+                    target.fill(0.0);
+                    fill(target, 0, remaining);
                     return None;
                 }
-                Some(target.len())
-            } else {
-                let target = &mut target[..end];
-                for (dst, &bits) in target.iter_mut().zip(data) {
-                    *dst = f32::from_bits(bits);
-                    if !dst.is_finite() {
-                        // add_to_volume accumulates, so discard the whole partial copy first.
-                        target.fill(0.0);
-                        fill(i, target, 0, remaining);
-                        return None;
-                    }
-                }
-                Some(end)
             }
-        }) {
-            fill(i, &mut target[..end], 0, remaining);
+            Some(end)
+        }
+    }) {
+        fill(&mut target[..end], 0, remaining);
+    }
+}
+
+fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<u8> {
+    let v = job.volume;
+    let command = input.normal(
+        job.sampler,
+        SHORT_STACK + job.first_page,
+        CAVE_PLANES,
+        GRID,
+        v.size_y,
+    )?;
+    let axes = &mut input.coordinates.as_flattened_mut()[4..];
+    let pages = axes.chunks_exact_mut(Y + 4 * v.size_y);
+    for (layer, page) in job.sampler.normal().layers().iter().zip(pages) {
+        let n = &layer.noise;
+        // Match NoiseStack::add_to_volume: scale the frequency before the position.
+        let xz = job.xz_scale * layer.frequency;
+        let vertical = job.y_scale * layer.frequency;
+        page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
+        for x in 0..GRID {
+            normal_x(&mut page[X + 4 * x..], n, f64::from(v.block_x(x)) * xz);
+        }
+        for z in 0..CAVE_PLANES {
+            let (k, rel, alpha) =
+                PerlinNoise::axis(f64::from(v.block_z(start + z)) * xz, n.offset_z);
+            axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
+        }
+        for y in 0..v.size_y {
+            let (k, rel, alpha) = PerlinNoise::axis(f64::from(v.block_y(y)) * vertical, n.offset_y);
+            axis(&mut page[Y + y * 4..], k as u32, rel, alpha);
         }
     }
+    Some(command)
+}
+
+// Give each noise worker two independent planes. The PPU starts with the fifth.
+const CAVE_PLANES: usize = GRID / NOISE_WORKERS;
+
+pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
+    let v = job.volume;
+    if v.size_x != GRID
+        || v.size_z != GRID
+        || !(2..=MAX_Y).contains(&v.size_y)
+        || job.sampler.normal().layers().len() != job.pages
+    {
+        return false;
+    }
+    let pending = std::array::from_fn::<_, NOISE_WORKERS, _>(|i| {
+        let mut worker = NOISE[i].try_lock().ok()?;
+        if !worker.available() {
+            return None;
+        }
+        let arg = prepare_caves(job, &mut worker.input, i * CAVE_PLANES)?;
+        worker
+            .submit_noise(arg, &CAVE_STATS, job.field)
+            .then_some(worker)
+    });
+    if pending.iter().all(Option::is_none) {
+        return false;
+    }
+
+    let fill = |dst: &mut [f32], start: usize, count: usize| {
+        let region = DensityVolume {
+            min_block_z: v.block_z(start),
+            size_z: count,
+            ..*v
+        };
+        job.sampler
+            .add_to_volume(dst, &region, job.xz_scale, job.y_scale, 1.0);
+    };
+    let plane = GRID * v.size_y;
+    let split = NOISE_WORKERS * CAVE_PLANES;
+    let (bands, tail) = buffer.split_at_mut(split * plane);
+    fill(tail, split, GRID - split);
+    for (i, (band, worker)) in bands
+        .chunks_exact_mut(plane * CAVE_PLANES)
+        .zip(pending)
+        .enumerate()
+    {
+        let offset = i * CAVE_PLANES;
+        if let Some(mut worker) = worker {
+            finish_grid(&mut worker, band, plane, |dst, z, count| {
+                fill(dst, offset + z, count)
+            });
+        } else {
+            fill(band, offset, CAVE_PLANES);
+        }
+    }
+    true
 }

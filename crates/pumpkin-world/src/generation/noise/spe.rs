@@ -2,7 +2,7 @@
 
 use super::{BlockStateSampler, ChunkNoiseGenerator, perlin::DoublePerlinNoiseSampler};
 use crate::generation::proto_chunk::ProtoChunk;
-use pumpkin_data::{Block, BlockState, BlockStateId};
+use pumpkin_data::{Block, BlockState, BlockStateId, chunk::DoublePerlinNoiseParameters as Params};
 use pumpkin_util::noise::{
     perlin::{NoiseStack, SmearedPerlinNoise},
     volume::DensityVolume,
@@ -20,6 +20,86 @@ type SampleNoise = fn(&LimitFields<'_>, [&mut [f32]; 2], &mut dyn FnMut());
 
 /// Evaluate both limit fields and invoke the PPU's main field sampler exactly once.
 pub static SAMPLE_NOISE: OnceLock<SampleNoise> = OnceLock::new();
+
+pub struct CaveGrid<'a> {
+    pub sampler: &'a DoublePerlinNoiseSampler,
+    pub volume: &'a DensityVolume,
+    pub xz_scale: f64,
+    pub y_scale: f64,
+    pub field: usize,
+    pub first_page: usize,
+    pub pages: usize,
+}
+
+type SampleCaves = fn(&CaveGrid<'_>, &mut [f32]) -> bool;
+pub static SAMPLE_CAVES: OnceLock<SampleCaves> = OnceLock::new();
+
+// Each nonzero octave contributes one layer from each half of NormalNoise.
+// Different scales of the same field share permutations, never coordinates.
+const CAVE_PAGES: [Option<(usize, usize, usize)>; Params::COUNT] = {
+    let fields = [
+        Params::CAVE_CHEESE,
+        Params::CAVE_ENTRANCE,
+        Params::CAVE_LAYER,
+        Params::SPAGHETTI_2D,
+        Params::SPAGHETTI_2D_MODULATOR,
+        Params::SPAGHETTI_2D_THICKNESS,
+        Params::SPAGHETTI_3D_1,
+        Params::SPAGHETTI_3D_2,
+        Params::SPAGHETTI_3D_RARITY,
+        Params::SPAGHETTI_3D_THICKNESS,
+        Params::SPAGHETTI_ROUGHNESS,
+        Params::SPAGHETTI_ROUGHNESS_MODULATOR,
+        Params::PILLAR,
+        Params::PILLAR_RARENESS,
+        Params::PILLAR_THICKNESS,
+        Params::NOODLE,
+        Params::NOODLE_RIDGE_A,
+        Params::NOODLE_RIDGE_B,
+        Params::NOODLE_THICKNESS,
+    ];
+    let mut slots = [None; Params::COUNT];
+    let mut first = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        let params = &fields[i];
+        let mut pages = 0;
+        let mut octave = 0;
+        while octave < params.amplitudes.len() {
+            if params.amplitudes[octave] != 0.0 {
+                pages += 2;
+            }
+            octave += 1;
+        }
+        slots[params.id] = Some((i, first, pages));
+        first += pages;
+        i += 1;
+    }
+    slots
+};
+
+pub(crate) fn sample_caves(
+    data: &pumpkin_data::noise_router::NoiseData,
+    sampler: &DoublePerlinNoiseSampler,
+    volume: &DensityVolume,
+    buffer: &mut [f32],
+) -> bool {
+    let (Some(run), Some((field, first_page, pages))) =
+        (SAMPLE_CAVES.get(), CAVE_PAGES[data.noise_id.id])
+    else {
+        return false;
+    };
+    let grid = CaveGrid {
+        sampler,
+        volume,
+        xz_scale: data.xz_scale,
+        y_scale: data.y_scale,
+        field,
+        first_page,
+        pages,
+    };
+    run(&grid, buffer)
+}
 
 pub const SIDE: usize = super::CHUNK_DIM as usize;
 pub type SurfaceNoise = [f32; SIDE * SIDE];

@@ -58,6 +58,10 @@ impl StaticIndependentChunkNoiseFunctionComponentImpl for Noise {
 
     fn sample_volume(&self, buffer: &mut [f32], volume: &DensityVolume) {
         buffer.fill(0.0);
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if crate::generation::noise::spe::sample_caves(self.data, &self.sampler, volume, buffer) {
+            return;
+        }
         self.sampler
             .add_to_volume(buffer, volume, self.data.xz_scale, self.data.y_scale, 1.0);
     }

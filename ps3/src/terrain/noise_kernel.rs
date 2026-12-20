@@ -1,10 +1,10 @@
-//! Limit fields and flat Perlin batches share the same corner and rounding code.
+//! Limit fields and ordinary Perlin batches share the same corner and rounding code.
 //! The lanes evaluate the near and far Z corners of one point.
 use crate::{
     kernel::{FESD, FRDS, convert, lerp, round},
     terrain_layout::{
         AMP, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, REFRESH,
-        TABLES, X, Y, Z,
+        ROW_BITS, TABLES, WIDE_GRID, X, Y, Z,
     },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
@@ -29,7 +29,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let job = a.create_label();
     let stop = a.create_label();
     let cached = a.create_label();
-    let flat = a.create_label();
+    let wide = a.create_label();
+    let normal = a.create_label();
     let upload = a.create_label();
     let evaluate = a.create_label();
     let octave = a.create_label();
@@ -73,7 +74,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .rdch(r9, channels::SPU_RdInMbox)
         .brz(r9, stop);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
-    a.andi(r10, r9, (REFRESH - 1) as i16).brz(r10, flat);
+    a.andi(r10, r9, (REFRESH - 1) as i16).brz(r10, normal);
+    a.ceqi(r15, r10, WIDE_GRID as i16).brnz(r15, wide);
     a.mov(r12, r6).mov(r13, r4);
     for transfer in 1..(NOISE_IN * 4 / 16384) {
         if transfer == TABLES * 4 / 16384 {
@@ -93,12 +95,23 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
 
     // Normal-noise tables have their own local-store range. A surface job
     // can never evict the limit tables, even if the reply is late.
-    a.bind_label(flat).mfc_wait_tag(r1, r15);
+    a.bind_label(wide)
+        .a(r12, r6, r8)
+        .a(r13, r4, r8)
+        .mfc_dma(r12, r0, r13, r8, r0, r2);
+    a.bind_label(normal).mfc_wait_tag(r1, r15);
     a.lqd(r89, r6, 0)
         .rotqbyi(r29, r89, 4)
         .rotqbyi(r90, r89, 8)
         .rotqbyi(r91, r89, 12);
-    a.ai(r19, r6, 16).il(r10, 1).il(r11, (FLAT_PAGE * 4) as i16);
+    // High bits hold the number of extra Y quadwords after the first.
+    a.rotmi(r10, r90, -ROW_BITS)
+        .andi(r90, r90, (1 << ROW_BITS) - 1)
+        .shli(r11, r10, 4)
+        .il(r15, (FLAT_PAGE * 4) as i16)
+        .a(r11, r11, r15)
+        .ai(r10, r10, 1)
+        .ai(r19, r6, 16);
     a.andi(r15, r9, REFRESH as i16).brz(r15, evaluate);
     a.ila(r13, (NOISE_IN * 4) as u32).a(r13, r4, r13);
     a.mov(r12, r29).mov(r15, r89);

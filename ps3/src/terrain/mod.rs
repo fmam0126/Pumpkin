@@ -8,7 +8,7 @@ use crate::mailbox::{Mailbox, STALLED};
 use ps3::spu::DmaBuf;
 use pumpkin_world::chunk::palette::spe::PACK_INDEXED;
 use pumpkin_world::generation::noise::spe::{
-    PLACE_BLOCKS, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
+    PLACE_BLOCKS, SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
 use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
@@ -22,6 +22,7 @@ pub struct Kernels {
     pub noise: bool,
     pub blocks: bool,
     pub surface: bool,
+    pub caves: bool,
     pub climate: bool,
     pub light: bool,
     pub pack: bool,
@@ -43,7 +44,9 @@ impl Kernels {
                 if self.surface {
                     let _ = SAMPLE_SURFACE.set(noise::surface);
                 }
-                if self.climate {
+                if self.caves {
+                    let _ = SAMPLE_CAVES.set(noise::caves);
+                } else if self.climate {
                     let _ = SAMPLE_CLIMATE.set(noise::climate);
                 }
             }
@@ -85,7 +88,7 @@ struct Totals {
 
 struct Meter {
     name: &'static str,
-    bit: u16,
+    bit: u64,
     totals: spin::Mutex<Totals>,
 }
 
@@ -134,6 +137,8 @@ static TEMP_STATS: Meter = Meter::new("temp", 4);
 static HUMID_STATS: Meter = Meter::new("humidity", 5);
 static LAND_STATS: Meter = Meter::new("land", 6);
 static SKY_STATS: Meter = Meter::new("sky", 7);
+// A separate first-result check per cave field, including after a late upload.
+static CAVE_STATS: Meter = Meter::new("caves", 13);
 static PACK_STATS: [Meter; 5] = [
     Meter::new("pack4", 8),
     Meter::new("pack5", 9),
@@ -158,14 +163,18 @@ pub fn write_status(text: &mut String) {
         surface.late + depth.late,
         surface.failed + depth.failed
     );
-    let _ = writeln!(
-        text,
-        "SPE  climate {}/{} used/chk | {} late {} fail",
-        climate.iter().map(|t| t.used).sum::<u64>(),
-        climate.iter().map(|t| t.checked).sum::<u64>(),
-        climate.iter().map(|t| t.late).sum::<u32>(),
-        climate.iter().map(|t| t.failed).sum::<u32>()
-    );
+    if SAMPLE_CLIMATE.get().is_some() {
+        let _ = writeln!(
+            text,
+            "SPE  climate {}/{} used/chk | {} late {} fail",
+            climate.iter().map(|t| t.used).sum::<u64>(),
+            climate.iter().map(|t| t.checked).sum::<u64>(),
+            climate.iter().map(|t| t.late).sum::<u32>(),
+            climate.iter().map(|t| t.failed).sum::<u32>()
+        );
+    } else {
+        CAVE_STATS.write(text);
+    }
     let sky = *SKY_STATS.totals.lock();
     let pack = PACK_STATS.each_ref().map(|m| *m.totals.lock());
     let _ = writeln!(
@@ -179,13 +188,16 @@ pub fn write_status(text: &mut String) {
         pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
     );
     let noise = *NOISE_STATS.totals.lock();
+    let caves = *CAVE_STATS.totals.lock();
     let _ = writeln!(
         text,
-        "SPE  tables hits/uploads | limit {}/{} flat {}/{}",
+        "SPE  tables hits/uploads | limit {}/{} flat {}/{} caves {}/{}",
         noise.hits,
         noise.uploads,
         surface.hits + climate.iter().map(|t| t.hits).sum::<u64>(),
-        surface.uploads + climate.iter().map(|t| t.uploads).sum::<u64>()
+        surface.uploads + climate.iter().map(|t| t.uploads).sum::<u64>(),
+        caves.hits,
+        caves.uploads
     );
     // The framebuffer draws the reserved header rows. The TTY also gets
     // individual counts, including on displays with only 18 text rows.
@@ -222,7 +234,8 @@ struct Worker<T, const N: usize> {
     mailbox: Option<Mailbox>,
     active: bool,
     verify: bool,
-    checked: u16,
+    checked: u64,
+    check_bit: u64,
     pending: Option<Instant>,
     input: DmaBuf<T>,
     output: DmaBuf<UnsafeCell<[u32; N]>>,
@@ -237,6 +250,7 @@ impl<T, const N: usize> Worker<T, N> {
             active: false,
             verify: false,
             checked: 0,
+            check_bit: 0,
             pending: None,
             input: DmaBuf::new(input),
             output: DmaBuf::new(UnsafeCell::new([0; N])),
@@ -314,13 +328,14 @@ impl<T, const N: usize> Worker<T, N> {
         self.submit_as(arg, self.primary)
     }
 
-    fn submit_noise(&mut self, arg: u8, meter: &'static Meter) -> bool {
+    fn submit_noise(&mut self, arg: u8, meter: &'static Meter, field: usize) -> bool {
         if !self.submit_as(arg, meter) {
             return false;
         }
+        self.check_bit <<= field;
         if arg & layout::REFRESH != 0 {
             // A new permutation set needs its own first usable comparison.
-            self.checked &= !meter.bit;
+            self.checked &= !self.check_bit;
             meter.totals.lock().uploads += 1;
         } else {
             meter.totals.lock().hits += 1;
@@ -330,6 +345,7 @@ impl<T, const N: usize> Worker<T, N> {
 
     fn submit_as(&mut self, arg: u8, meter: &'static Meter) -> bool {
         self.meter = meter;
+        self.check_bit = meter.bit;
         if self.mailbox.as_mut().is_some_and(|m| m.submit(arg)) {
             self.pending = Some(Instant::now());
             return true;
@@ -347,7 +363,7 @@ impl<T, const N: usize> Worker<T, N> {
             }
             return false;
         }
-        let check = self.verify || self.checked & self.meter.bit == 0;
+        let check = self.verify || self.checked & self.check_bit == 0;
         // SAFETY: the matching token follows all PUTs. The worker lock
         // prevents another command until this callback has returned.
         let output = unsafe { &*self.output.get() };
@@ -357,7 +373,7 @@ impl<T, const N: usize> Worker<T, N> {
         };
         if check {
             if n > 0 {
-                self.checked |= self.meter.bit;
+                self.checked |= self.check_bit;
             }
             self.meter.totals.lock().checked += n as u64;
         } else {
