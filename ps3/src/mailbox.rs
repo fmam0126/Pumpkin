@@ -10,6 +10,9 @@ use std::{
 const ADDRESSES: usize = 0x1000;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+// Only determines when to retire a stuck worker. No generation thread waits for it.
+#[cfg(feature = "density")]
+pub const STALLED: Duration = Duration::from_millis(100);
 #[cfg(not(feature = "density"))]
 pub const JOB_TIMEOUT: Duration = Duration::from_millis(5);
 

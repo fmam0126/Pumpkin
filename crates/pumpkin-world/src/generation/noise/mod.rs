@@ -2,6 +2,8 @@ pub mod aquifer_sampler;
 pub mod ore_sampler;
 pub mod perlin;
 pub mod router;
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+pub mod spe;
 
 use pumpkin_data::{Block, BlockState, noise_settings::GenerationShapeConfig};
 use pumpkin_util::{math::vector3::Vector3, random::xoroshiro128::XoroshiroSplitter};

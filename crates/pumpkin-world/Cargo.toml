@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 ps3-spe = []
 ps3-density = []
+ps3-terrain = ["ps3-density"]
 
 [dependencies]
 pumpkin-nbt.workspace = true

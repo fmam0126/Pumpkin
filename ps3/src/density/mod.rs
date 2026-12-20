@@ -1,10 +1,8 @@
 //! Asynchronous Z-slab interpolation. The generation thread fills the other
 //! cells before collecting any replies. Only it writes to Pumpkin's buffers.
 
-mod layout;
-
-use crate::mailbox::{Mailbox, STARTUP_TIMEOUT};
-use layout::{CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, WIDTH};
+use crate::layout::{CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, WIDTH};
+use crate::mailbox::{Mailbox, STALLED, STARTUP_TIMEOUT};
 use ps3::spu::{self, DmaBuf};
 use pumpkin_world::generation::noise::router::{
     chunk_density_function::spe::{Fill, INTERPOLATE},
@@ -16,14 +14,12 @@ use std::{
     fs::File,
     io::{ErrorKind, Read},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const KERNEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/density.spu"));
 const LANES: usize = 2;
 const SLABS: usize = WIDTH / CELL_XZ;
-// Only determines when to retire a stuck worker. No generation thread waits for it.
-const STALLED: Duration = Duration::from_millis(100);
 const _: () = assert!(KERNEL.len() <= 0x1000 && LANES < SLABS);
 
 struct Lane {
@@ -281,29 +277,59 @@ fn interpolate(
     true
 }
 
-fn mode() -> Result<(usize, bool), Box<dyn Error>> {
+struct Mode {
+    count: usize,
+    verify: bool,
+    #[cfg(feature = "terrain")]
+    extra: crate::terrain::Kernels,
+}
+
+fn mode() -> Result<Mode, Box<dyn Error>> {
     let mut text = String::new();
     match File::open("density-mode.txt") {
-        Ok(file) => file.take(16).read_to_string(&mut text)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((LANES, false)),
+        Ok(file) => {
+            file.take(16).read_to_string(&mut text)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            text.push_str(if cfg!(feature = "terrain") {
+                "verify"
+            } else {
+                "2"
+            });
+        }
         Err(e) => return Err(e.into()),
-    };
-    match text.trim() {
-        "0" => Ok((0, false)),
-        "1" => Ok((1, false)),
-        "2" => Ok((2, false)),
-        "verify" => Ok((LANES, true)),
-        _ => Err("invalid density-mode.txt".into()),
     }
+    let name = text.trim();
+    let count = match name {
+        "0" => 0,
+        "1" => 1,
+        "2" | "verify" => LANES,
+        #[cfg(feature = "terrain")]
+        "noise" => LANES,
+        _ => return Err("invalid density-mode.txt".into()),
+    };
+    Ok(Mode {
+        count,
+        verify: name == "verify",
+        #[cfg(feature = "terrain")]
+        extra: crate::terrain::Kernels {
+            noise: matches!(name, "noise" | "verify"),
+        },
+    })
 }
 
 fn initialize() -> Result<(), Box<dyn Error>> {
-    let (count, verify) = mode()?;
+    let mode = mode()?;
+    let count = mode.count;
+    let verify = mode.verify;
     if count == 0 {
         tracing::info!("SPE density disabled for PPU control");
         return Ok(());
     }
-    spu::initialize(6, count as u32).map_err(|e| e.to_string())?;
+    let requested = count as u32;
+    #[cfg(feature = "terrain")]
+    let requested = requested + mode.extra.count();
+    spu::initialize(6, requested).map_err(|e| e.to_string())?;
     for slot in &QUEUE[..count] {
         let mut lane = slot.lock().unwrap_or_else(|e| e.into_inner());
         match lane.initialize(verify) {
@@ -322,6 +348,8 @@ fn initialize() -> Result<(), Box<dyn Error>> {
         .set(interpolate)
         .map_err(|_| "already installed")?;
     tracing::info!("SPE density ready, {active} workers, verify all = {verify}");
+    #[cfg(feature = "terrain")]
+    mode.extra.start(verify);
     Ok(())
 }
 
@@ -336,6 +364,8 @@ pub fn start() -> Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(feature = "terrain")]
+        crate::terrain::shutdown();
         for slot in &QUEUE {
             let mut lane = slot.lock().unwrap_or_else(|e| e.into_inner());
             lane.active = false;

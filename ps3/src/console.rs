@@ -112,6 +112,7 @@ fn status_rows(cols: usize) -> usize {
     3 + timings
         + cfg!(any(feature = "spe", feature = "density")) as usize
         + cfg!(feature = "density") as usize
+        + cfg!(feature = "terrain") as usize
 }
 
 impl Display {
@@ -166,6 +167,8 @@ impl Display {
             self.status = format_status(&sample, self.cols);
             #[cfg(any(feature = "spe", feature = "density"))]
             self.status.push_str(&crate::spe::status());
+            #[cfg(feature = "terrain")]
+            crate::terrain::write_status(&mut self.status);
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
         }

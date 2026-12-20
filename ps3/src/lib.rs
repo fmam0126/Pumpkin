@@ -1,12 +1,17 @@
 //! Start Pumpkin with the PS3 screen as its tracing sink.
 
 mod console;
+#[cfg(feature = "density")]
+#[path = "density/layout.rs"]
+mod layout;
 #[cfg(any(feature = "spe", feature = "density"))]
 mod mailbox;
 mod platform;
 #[cfg(any(feature = "spe", feature = "density"))]
 #[cfg_attr(feature = "density", path = "density/mod.rs")]
 mod spe;
+#[cfg(feature = "terrain")]
+mod terrain;
 
 use console::{ConsoleOutput, Display};
 use ps3::sys::syscalls;

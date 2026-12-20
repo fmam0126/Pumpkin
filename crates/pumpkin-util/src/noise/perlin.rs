@@ -403,6 +403,49 @@ impl SmearedPerlinNoise {
             fudge_limit / self.fudge_y_scale + SHIFT_UP_EPSILON,
         )) * self.fudge_y_scale
     }
+
+    #[inline]
+    fn horizontal_axis(value: f64) -> (i32, f32, f32) {
+        let floor = floor_to_i32(value);
+        let relative = (value - f64::from(floor)) as f32;
+        (floor, relative, smoothstep(relative))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn column_x(&self, x: f64) -> (i32, f32, f32) {
+        Self::horizontal_axis(wrap(x) + self.noise.offset_x)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn column_z(&self, z: f64) -> (i32, f32, f32) {
+        Self::horizontal_axis(wrap(z) + self.noise.offset_z)
+    }
+
+    /// The smear affects the gradient distance but not the interpolation weight.
+    #[inline]
+    #[must_use]
+    pub fn column_y(&self, original_y: f64) -> (i32, f32, f32) {
+        let y = wrap(original_y) + self.noise.offset_y;
+        let floor_y = floor_to_i32(y);
+        let relative = y - f64::from(floor_y);
+        let fudged = (relative - self.compute_fudge_y(original_y, relative)) as f32;
+        (floor_y, fudged, smoothstep(relative as f32))
+    }
+}
+
+#[cfg(target_vendor = "ps3")]
+pub mod spe {
+    use super::SmearedPerlinNoise;
+
+    pub const GRADIENTS: &[[f32; 3]; 16] = &super::GRADIENTS;
+
+    impl SmearedPerlinNoise {
+        pub const fn permutations(&self) -> &[u8; 256] {
+            &self.noise.perms
+        }
+    }
 }
 
 impl Noise for SmearedPerlinNoise {
@@ -439,24 +482,17 @@ impl Noise for SmearedPerlinNoise {
         let mut corners = Corners::zero();
         let mut index = 0;
         for index_z in 0..volume.size_z {
-            let z = wrap(f64::from(volume.block_z(index_z)) * xz_scale) + self.noise.offset_z;
-            let floor_z = floor_to_i32(z);
-            let relative_z = (z - f64::from(floor_z)) as f32;
-            let alpha_z = smoothstep(relative_z);
+            let (floor_z, relative_z, alpha_z) =
+                self.column_z(f64::from(volume.block_z(index_z)) * xz_scale);
             for index_x in 0..volume.size_x {
-                let x = wrap(f64::from(volume.block_x(index_x)) * xz_scale) + self.noise.offset_x;
-                let floor_x = floor_to_i32(x);
-                let relative_x = (x - f64::from(floor_x)) as f32;
+                let (floor_x, relative_x, alpha_x) =
+                    self.column_x(f64::from(volume.block_x(index_x)) * xz_scale);
                 let x0 = self.noise.permute(floor_x);
                 let x1 = self.noise.permute(floor_x + 1);
-                let alpha_x = smoothstep(relative_x);
                 let mut last_floor_y = i32::MIN;
                 for index_y in 0..volume.size_y {
                     let original_y = f64::from(volume.block_y(index_y)) * y_scale;
-                    let y = wrap(original_y) + self.noise.offset_y;
-                    let floor_y = floor_to_i32(y);
-                    let relative_y = y - f64::from(floor_y);
-                    let alpha_y = smoothstep(relative_y as f32);
+                    let (floor_y, fudged_relative_y, alpha_y) = self.column_y(original_y);
                     if last_floor_y != floor_y {
                         self.noise.corners(
                             x0,
@@ -469,8 +505,6 @@ impl Noise for SmearedPerlinNoise {
                         );
                         last_floor_y = floor_y;
                     }
-                    let fudged_relative_y =
-                        (relative_y - self.compute_fudge_y(original_y, relative_y)) as f32;
                     buffer[index] +=
                         amplitude * corners.lerp(alpha_x, alpha_y, alpha_z, fudged_relative_y);
                     index += 1;

@@ -15,6 +15,7 @@ crate-type = ["staticlib"]
 [features]
 spe = ["ps3/spu", "pumpkin-world/ps3-spe"]
 density = ["ps3/spu", "pumpkin-world/ps3-density", "dep:ps3-spu-asm"]
+terrain = ["density", "pumpkin-world/ps3-terrain"]
 
 [build-dependencies]
 ps3-spu-asm = { path = "target/rust-ps3/crates/ps3-spu-asm", optional = true }

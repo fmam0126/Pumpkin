@@ -5,17 +5,17 @@ use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
 
 // The SDK assembler lacks these conversions. FESD widens the even words
 // and FRDS packs exactly representable doubles into the same words.
-fn convert(a: &mut SpuAsm, opcode: u32, dst: Reg, src: Reg) {
+pub(crate) fn convert(a: &mut SpuAsm, opcode: u32, dst: Reg, src: Reg) {
     a.emit_raw((opcode << 21) | (u32::from(src.index()) << 7) | u32::from(dst.index()));
 }
 
-const FESD: u32 = 0x3b8;
-const FRDS: u32 = 0x3b9;
+pub(crate) const FESD: u32 = 0x3b8;
+pub(crate) const FRDS: u32 = 0x3b9;
 
 // Keep a widened f32 in each lane. FRDS can truncate in RPCS3, so round
 // the 29 excess fraction bits explicitly. Adding half minus one plus the
 // retained low bit breaks ties to even. Carry only into the paired high word.
-fn round(a: &mut SpuAsm, reg: Reg) {
+pub(crate) fn round(a: &mut SpuAsm, reg: Reg) {
     a.rotmi(r68, reg, -29).and(r68, r68, r65).a(r68, r68, r66);
     a.a(r69, reg, r68).clgt(r70, reg, r69).rotqbyi(r70, r70, 4);
     a.sf(r69, r70, r69).and(reg, r69, r67);
@@ -23,7 +23,7 @@ fn round(a: &mut SpuAsm, reg: Reg) {
 
 // Mirror Pumpkin's f32 start + delta * (end - start) without FMA or
 // the SPU single-precision instructions' truncation.
-fn lerp(a: &mut SpuAsm, dst: Reg, start: Reg, end: Reg, delta: Reg) {
+pub(crate) fn lerp(a: &mut SpuAsm, dst: Reg, start: Reg, end: Reg, delta: Reg) {
     a.dfs(dst, end, start);
     round(a, dst);
     a.dfm(dst, dst, delta);

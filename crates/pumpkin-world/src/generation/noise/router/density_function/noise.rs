@@ -408,6 +408,36 @@ impl InterpolatedNoiseSampler {
     fn choice(main: f32) -> f32 {
         (main + 0.5).clamp(0.0, 1.0)
     }
+
+    fn sample_fields(&self, volume: &DensityVolume, buffer: &mut [f32], limits: [&mut [f32]; 2]) {
+        let mut main = || {
+            self.main_noise.add_to_volume(
+                buffer,
+                volume,
+                self.main_xz_multiplier,
+                self.main_y_multiplier,
+                1.0,
+            );
+        };
+        let stacks = [&self.min_limit_noise, &self.max_limit_noise];
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        {
+            use crate::generation::noise::spe::{LimitFields, SAMPLE_NOISE};
+            if let Some(run) = SAMPLE_NOISE.get() {
+                let job = LimitFields {
+                    stacks,
+                    volume,
+                    xz_scale: self.xz_multiplier,
+                    y_scale: self.y_multiplier,
+                };
+                return run(&job, limits, &mut main);
+            }
+        }
+        main();
+        for (dst, stack) in limits.into_iter().zip(stacks) {
+            stack.add_to_volume(dst, volume, self.xz_multiplier, self.y_multiplier, 1.0);
+        }
+    }
 }
 
 impl NoiseFunctionComponentRange for InterpolatedNoiseSampler {
@@ -463,36 +493,13 @@ impl StaticIndependentChunkNoiseFunctionComponentImpl for InterpolatedNoiseSampl
 
     fn sample_volume(&self, buffer: &mut [f32], volume: &DensityVolume) {
         buffer.fill(0.0);
-        self.main_noise.add_to_volume(
-            buffer,
-            volume,
-            self.main_xz_multiplier,
-            self.main_y_multiplier,
-            1.0,
-        );
-        for value in buffer.iter_mut() {
-            *value = Self::choice(*value);
-        }
         let mut first = DensityBuffer::acquire(volume);
-        first.fill(0.0);
-        self.min_limit_noise.add_to_volume(
-            &mut first,
-            volume,
-            self.xz_multiplier,
-            self.y_multiplier,
-            1.0,
-        );
         let mut second = DensityBuffer::acquire(volume);
+        first.fill(0.0);
         second.fill(0.0);
-        self.max_limit_noise.add_to_volume(
-            &mut second,
-            volume,
-            self.xz_multiplier,
-            self.y_multiplier,
-            1.0,
-        );
+        self.sample_fields(volume, buffer, [&mut first, &mut second]);
         for ((value, first), second) in buffer.iter_mut().zip(first.iter()).zip(second.iter()) {
-            let alpha = *value;
+            let alpha = Self::choice(*value);
             *value = if alpha == 0.0 {
                 *first
             } else if alpha == 1.0 {

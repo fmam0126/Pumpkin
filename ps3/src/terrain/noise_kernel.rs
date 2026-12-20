@@ -1,0 +1,162 @@
+//! Three Z planes of one smeared Perlin limit stack. The lanes in a register
+//! evaluate the near and far Z corners of the same point.
+use crate::{
+    kernel::{FESD, FRDS, convert, lerp, round},
+    terrain_layout::{AMP, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES, X, Y, Z},
+};
+use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
+
+fn lookup(a: &mut SpuAsm, dst: Reg, table: Reg, index: Reg) {
+    a.andi(r50, index, 255).shli(r50, r50, 2);
+    a.lqx(dst, table, r50).rotqby(dst, dst, r50);
+}
+
+fn alpha(a: &mut SpuAsm, dst: Reg, axis: Reg) {
+    a.shufb(dst, axis, axis, r79);
+    convert(a, FESD, dst, dst);
+}
+
+pub fn assemble() -> Result<Vec<u8>, AsmError> {
+    const INPUT: u32 = 0x2000;
+    const SUM: u32 = INPUT + (NOISE_IN * 4) as u32;
+    const OUTPUT: u32 = SUM + (NOISE_OUT * 16) as u32;
+    const _: () = assert!(NOISE_IN * 4 == 65536 && OUTPUT as usize + NOISE_OUT * 4 <= 256 * 1024);
+
+    let mut a = SpuAsm::new();
+    let job = a.create_label();
+    let stop = a.create_label();
+    let octave = a.create_label();
+    let z = a.create_label();
+    let x = a.create_label();
+    let y = a.create_label();
+    let pack = a.create_label();
+
+    a.il(r0, 0)
+        .il(r1, 1)
+        .il(r2, mfc::GET_CMD as i16)
+        .il(r3, mfc::PUT_CMD as i16);
+    a.lqa(r4, 0x1000).rotqbyi(r5, r4, 4);
+    a.ila(r6, INPUT).ila(r7, SUM).il(r8, 16384);
+    a.il(r11, (PAGE * 4) as i16).il(r14, (GRAD * 4) as i16);
+    a.ilhu(r71, 0x8000).ila(r72, OUTPUT);
+    let masks = [
+        // Masks consumed by the same binary32 rounding code as the interpolator.
+        (r65, [0, 1, 0, 1]),
+        (r66, [0, 0x0fff_ffff, 0, 0x0fff_ffff]),
+        (r67, [u32::MAX, 0xe000_0000, u32::MAX, 0xe000_0000]),
+        (r79, [0x0c0d0e0f; 4]),
+        // X and Y displacements, then both Z displacements for each XY corner.
+        (r80, [0x04050607, 0x08090a0b, 0x14151617, 0x18191a1b]),
+        (r81, [0x00010203, 0x08090a0b, 0x14151617, 0x18191a1b]),
+        (r82, [0x04050607, 0x08090a0b, 0x14151617, 0x18191a1b]),
+        (r83, [0x00010203, 0x0c0d0e0f, 0x14151617, 0x18191a1b]),
+        (r84, [0x04050607, 0x0c0d0e0f, 0x14151617, 0x18191a1b]),
+        (r85, [0, 0x01010101, 0x02020202, 0x03030303]),
+        (r86, [0x00010203; 4]),
+        (r87, [0x00010203, 0x10111213, 0, 0]),
+        (r88, [0x00010203, 0x04050607, 0x10111213, 0x14151617]),
+    ];
+    let labels = masks.map(|(reg, _)| {
+        let label = a.create_label();
+        a.lqa(reg, label);
+        label
+    });
+
+    a.bind_label(job)
+        .rdch(r9, channels::SPU_RdInMbox)
+        .brz(r9, stop);
+    a.mfc_dma(r6, r0, r4, r8, r0, r2);
+    a.mov(r12, r6).mov(r13, r4);
+    for _ in 1..(NOISE_IN * 4 / 16384) {
+        a.a(r12, r12, r8)
+            .a(r13, r13, r8)
+            .mfc_dma(r12, r0, r13, r8, r0, r2);
+    }
+    a.andi(r10, r9, 255).il(r34, OCTAVES as i16).mov(r19, r6);
+    a.mfc_wait_tag(r1, r15);
+    a.bind_label(octave)
+        .mov(r35, r7)
+        .mov(r16, r19)
+        .il(r31, PLANES as i16);
+    a.lqd(r23, r19, (AMP * 4) as i16);
+    convert(&mut a, FESD, r23, r23);
+    a.a(r27, r19, r14).ceqi(r63, r34, OCTAVES as i16);
+    a.bind_label(z).lqd(r22, r16, (Z * 4) as i16);
+    alpha(&mut a, r26, r22);
+    a.mov(r17, r19).il(r32, GRID as i16);
+    a.bind_label(x).lqd(r20, r17, (X * 4) as i16);
+    alpha(&mut a, r24, r20);
+    a.rotmi(r28, r20, -8).mov(r18, r19).mov(r33, r10);
+    a.bind_label(y).lqd(r21, r18, (Y * 4) as i16);
+    alpha(&mut a, r25, r21);
+    a.a(r37, r28, r21).a(r38, r20, r21);
+    lookup(&mut a, r39, r19, r37);
+    lookup(&mut a, r40, r19, r38);
+    a.shufb(r44, r20, r21, r80);
+
+    // Each gradient has two signed unit components. Select those terms from
+    // [x, y, z, z-1] and its negation, avoiding all multiplies by 0 or ±1.
+    for (dst, pair, upper, mask) in [
+        (r52, r39, false, r81),
+        (r53, r40, false, r82),
+        (r54, r39, true, r83),
+        (r55, r40, true, r84),
+    ] {
+        if upper {
+            a.a(r41, pair, r22);
+        } else {
+            a.rotmi(r41, pair, -8).a(r41, r41, r22);
+        }
+        lookup(&mut a, r42, r27, r41);
+        a.shufb(r42, r42, r42, r85).or(r42, r42, r86);
+        a.shufb(r45, r44, r22, mask).xor(r46, r45, r71);
+        a.shufb(r47, r45, r46, r42).rotqbyi(r48, r47, 4);
+        convert(&mut a, FESD, r47, r47);
+        convert(&mut a, FESD, r48, r48);
+        a.dfa(dst, r47, r48);
+        round(&mut a, dst);
+    }
+    lerp(&mut a, r56, r52, r53, r24);
+    lerp(&mut a, r57, r54, r55, r24);
+    lerp(&mut a, r58, r56, r57, r25);
+    a.rotqbyi(r59, r58, 8);
+    lerp(&mut a, r60, r58, r59, r26);
+    a.dfm(r60, r60, r23);
+    round(&mut a, r60);
+    a.lqd(r61, r35, 0).andc(r61, r61, r63).dfa(r62, r61, r60);
+    round(&mut a, r62);
+    a.stqd(r62, r35, 0).ai(r35, r35, 16);
+    a.ai(r18, r18, 16).ai(r33, r33, -1).brnz(r33, y);
+    a.ai(r17, r17, 16).ai(r32, r32, -1).brnz(r32, x);
+    a.ai(r16, r16, 16).ai(r31, r31, -1).brnz(r31, z);
+    a.a(r19, r19, r11).ai(r34, r34, -1).brnz(r34, octave);
+
+    // The PPU consumes only the valid words of the last quadword.
+    a.mpyi(r73, r10, (PLANES * GRID) as i16)
+        .ai(r73, r73, 3)
+        .rotmi(r73, r73, -2);
+    a.shli(r74, r73, 4).mov(r35, r7).mov(r36, r72);
+    a.bind_label(pack);
+    for (reg, offset) in [(r52, 0), (r53, 16), (r54, 32), (r55, 48)] {
+        a.lqd(reg, r35, offset);
+        convert(&mut a, FRDS, reg, reg);
+    }
+    a.shufb(r56, r52, r53, r87).shufb(r57, r54, r55, r87);
+    a.shufb(r58, r56, r57, r88).stqd(r58, r36, 0);
+    a.ai(r35, r35, 64)
+        .ai(r36, r36, 16)
+        .ai(r73, r73, -1)
+        .brnz(r73, pack);
+    a.sync()
+        .mfc_dma(r72, r0, r5, r74, r0, r3)
+        .mfc_wait_tag(r1, r15);
+    a.wrch(channels::SPU_WrOutMbox, r9).br(job);
+    a.bind_label(stop).stop(0x2000).align_16();
+    for (label, (_, words)) in labels.into_iter().zip(masks) {
+        a.bind_label(label);
+        for word in words {
+            a.emit_raw(word);
+        }
+    }
+    a.try_finish()
+}
