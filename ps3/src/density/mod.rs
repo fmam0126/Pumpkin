@@ -316,9 +316,9 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
             noise: !matches!(name, "0" | "1" | "2" | "blocks"),
             blocks: !matches!(name, "0" | "1" | "2" | "noise"),
             surface: matches!(name, "surface" | "all" | "verify"),
-            climate: matches!(name, "climate" | "all" | "verify"),
-            light: matches!(name, "light" | "all" | "verify"),
-            pack: matches!(name, "pack" | "all" | "verify"),
+            climate: name == "climate",
+            light: name == "light",
+            pack: name == "pack",
         },
     })
 }

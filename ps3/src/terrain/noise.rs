@@ -107,7 +107,7 @@ fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
                 layer.noise.column_y(f64::from(volume.block_y(y)) * y_scale);
             axis(&mut page[Y + 4 * y..], floor as u32, relative, alpha);
         }
-        for z in 0..PLANES {
+        for z in 0..GRID {
             let (floor, relative, alpha) = layer
                 .noise
                 .column_z(f64::from(volume.block_z(z)) * xz_scale);
@@ -282,11 +282,8 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
             .then_some(worker)
     });
     main();
-    let band = GRID * PLANES * volume.size_y;
     for (i, (target, worker)) in out.iter_mut().zip(&pending).enumerate() {
-        if worker.is_some() {
-            fill(i, &mut target[band..], PLANES, GRID - PLANES);
-        } else {
+        if worker.is_none() {
             fill(i, target, 0, volume.size_z);
         }
     }
@@ -294,10 +291,19 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
         let Some(mut worker) = worker else {
             continue;
         };
-        let target = &mut target[..band];
+        // Work backwards while the SPE finishes. Each plane is independent,
+        // and the untouched prefix is still zero for add_to_volume.
+        let plane = GRID * volume.size_y;
+        let mut remaining = GRID;
+        while remaining > 1 && !worker.poll() && worker.active {
+            remaining -= 1;
+            let offset = remaining * plane;
+            fill(i, &mut target[offset..offset + plane], remaining, 1);
+        }
+        let end = remaining * plane;
         if !worker.finish(|data, check| {
             if check {
-                fill(i, target, 0, PLANES);
+                fill(i, &mut target[..end], 0, remaining);
                 if let Some(k) = target.iter().zip(data).position(|(a, b)| a.to_bits() != *b) {
                     tracing::warn!(
                         "SPE noise mismatch at {k}: PPU {:08x}, SPE {:08x}",
@@ -306,20 +312,22 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
                     );
                     return None;
                 }
+                Some(target.len())
             } else {
+                let target = &mut target[..end];
                 for (dst, &bits) in target.iter_mut().zip(data) {
                     *dst = f32::from_bits(bits);
                     if !dst.is_finite() {
                         // add_to_volume accumulates, so discard the whole partial copy first.
                         target.fill(0.0);
-                        fill(i, target, 0, PLANES);
+                        fill(i, target, 0, remaining);
                         return None;
                     }
                 }
+                Some(end)
             }
-            Some(band)
         }) {
-            fill(i, target, 0, PLANES);
+            fill(i, &mut target[..end], 0, remaining);
         }
     }
 }

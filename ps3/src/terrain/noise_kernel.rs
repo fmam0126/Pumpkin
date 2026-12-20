@@ -3,8 +3,8 @@
 use crate::{
     kernel::{FESD, FRDS, convert, lerp, round},
     terrain_layout::{
-        AMP, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES,
-        REFRESH, TABLES, X, Y, Z,
+        AMP, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, REFRESH,
+        TABLES, X, Y, Z,
     },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
@@ -86,7 +86,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.bind_label(cached).ila(r29, INPUT + (TABLES * 4) as u32);
     a.mov(r11, r92)
         .il(r89, OCTAVES as i16)
-        .il(r90, PLANES as i16)
+        .il(r90, GRID as i16)
         .il(r91, GRID as i16)
         .mov(r19, r6);
     a.mfc_wait_tag(r1, r15).br(evaluate);

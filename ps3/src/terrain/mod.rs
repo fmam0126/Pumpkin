@@ -14,7 +14,6 @@ use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
 
 const NOISE_WORKERS: usize = 2;
-const _: () = assert!(layout::PLANES < layout::GRID);
 const NOISE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noise.spu"));
 const BLOCK_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blocks.spu"));
 const _: () = assert!(NOISE_CODE.len() <= 0x1000 && BLOCK_CODE.len() <= 0x1000);
@@ -272,6 +271,10 @@ impl<T, const N: usize> Worker<T, N> {
     }
 
     fn poll(&mut self) -> bool {
+        // A limit job may already have collected its reply between PPU planes.
+        if !self.active || self.pending.is_none() {
+            return self.active;
+        }
         match self
             .mailbox
             .as_ref()

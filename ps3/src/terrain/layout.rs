@@ -7,7 +7,6 @@ pub const PAGE: usize = 512;
 pub const PERM: usize = 256;
 pub const GRAD: usize = PERM;
 pub const GRID: usize = GRID_X;
-pub const PLANES: usize = 4;
 pub const MAX_Y: usize = MAX_CELLS_Y + 1;
 pub const REFRESH: u8 = 0x80;
 pub const X: usize = 0;
@@ -16,7 +15,8 @@ pub const AMP: usize = Z + WIDTH * 4;
 pub const Y: usize = AMP + 4;
 pub const TABLES: usize = PAGE * OCTAVES;
 pub const NOISE_IN: usize = TABLES * 2;
-pub const NOISE_OUT: usize = (GRID * PLANES * MAX_Y).next_multiple_of(4);
+pub const NOISE_OUT: usize = (GRID * GRID * MAX_Y).next_multiple_of(4);
+const _: () = assert!(NOISE_OUT * 4 <= 16384);
 const _: () = assert!(Y + MAX_Y * 4 <= PAGE);
 const _: () = assert!(GRAD + PERM == PAGE && MAX_Y < REFRESH as usize);
 

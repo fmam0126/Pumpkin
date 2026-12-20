@@ -73,7 +73,7 @@ def main():
     prepare()
     # Keep --link-only and packaging from mixing variants.
     target = TARGET / (args.variant or "")
-    dist = DIST / ("terrain-107" if args.variant == "terrain" else args.variant or "")
+    dist = DIST / ("terrain-108" if args.variant == "terrain" else args.variant or "")
     if not args.link_only:
         run("cargo", "+nightly", "build", "--locked", "--release", "--target-dir", target, "--target",
             HERE / f"{TRIPLE}.json", "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
