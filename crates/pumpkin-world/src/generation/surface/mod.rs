@@ -213,12 +213,7 @@ impl<'a> MaterialRuleContext<'a> {
         }
     }
 
-    fn sample_run_depth(&self) -> i32 {
-        let noise = f64::from(self.surface_noise.sample(
-            self.block_pos_x as f64,
-            0.0,
-            self.block_pos_z as f64,
-        ));
+    fn sample_run_depth(&self, noise: f32) -> i32 {
         let rand_val = if self.legacy_random_source {
             use pumpkin_util::random::{RandomImpl, hash_block_pos, legacy_rand::LegacyRand};
             let mut root = LegacyRand::from_seed(self.world_seed);
@@ -231,14 +226,19 @@ impl<'a> MaterialRuleContext<'a> {
                 .split_pos(self.block_pos_x, 0, self.block_pos_z)
                 .next_f64()
         };
-        (noise * 2.75 + 3.0 + rand_val * 0.25) as i32
+        (f64::from(noise) * 2.75 + 3.0 + rand_val * 0.25) as i32
     }
 
     pub fn init_horizontal(&mut self, x: i32, z: i32) {
+        let noise = self.surface_noise.sample(f64::from(x), 0.0, f64::from(z));
+        self.init_with_noise(x, z, noise);
+    }
+
+    pub(crate) fn init_with_noise(&mut self, x: i32, z: i32, noise: f32) {
         self.unique_horizontal_pos_value += 1;
         self.block_pos_x = x;
         self.block_pos_z = z;
-        self.run_depth = self.sample_run_depth();
+        self.run_depth = self.sample_run_depth(noise);
     }
 
     pub const fn init_vertical(

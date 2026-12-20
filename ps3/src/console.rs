@@ -112,7 +112,7 @@ fn status_rows(cols: usize) -> usize {
     3 + timings
         + cfg!(any(feature = "spe", feature = "density")) as usize
         + cfg!(feature = "density") as usize
-        + 2 * cfg!(feature = "terrain") as usize
+        + 4 * cfg!(feature = "terrain") as usize
 }
 
 impl Display {

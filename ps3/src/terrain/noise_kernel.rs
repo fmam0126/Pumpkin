@@ -1,9 +1,10 @@
-//! Four Z planes of one smeared Perlin limit stack. The lanes in a register
-//! evaluate the near and far Z corners of the same point.
+//! Limit fields and flat Perlin batches share the same corner and rounding code.
+//! The lanes evaluate the near and far Z corners of one point.
 use crate::{
     kernel::{FESD, FRDS, convert, lerp, round},
     terrain_layout::{
-        AMP, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES, REFRESH, TABLES, X, Y, Z,
+        AMP, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES,
+        REFRESH, TABLES, X, Y, Z,
     },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
@@ -22,12 +23,15 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     const INPUT: u32 = 0x2000;
     const SUM: u32 = INPUT + (NOISE_IN * 4) as u32;
     const OUTPUT: u32 = SUM + (NOISE_OUT * 16) as u32;
-    const _: () = assert!(NOISE_IN * 4 == 65536 && OUTPUT as usize + NOISE_OUT * 4 <= 256 * 1024);
+    const _: () = assert!(NOISE_IN * 4 == 65536 && OUTPUT as usize + NOISE_OUT * 4 <= FLAT_CACHE);
 
     let mut a = SpuAsm::new();
     let job = a.create_label();
     let stop = a.create_label();
     let cached = a.create_label();
+    let flat = a.create_label();
+    let upload = a.create_label();
+    let evaluate = a.create_label();
     let octave = a.create_label();
     let z = a.create_label();
     let x = a.create_label();
@@ -40,7 +44,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .il(r3, mfc::PUT_CMD as i16);
     a.lqa(r4, 0x1000).rotqbyi(r5, r4, 4);
     a.ila(r6, INPUT).ila(r7, SUM).il(r8, 16384);
-    a.il(r11, (PAGE * 4) as i16).il(r14, (GRAD * 4) as i16);
+    a.il(r92, (PAGE * 4) as i16).il(r14, (GRAD * 4) as i16);
     a.ilhu(r71, 0x8000).ila(r72, OUTPUT);
     let masks = [
         // Masks consumed by the same binary32 rounding code as the interpolator.
@@ -69,30 +73,54 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .rdch(r9, channels::SPU_RdInMbox)
         .brz(r9, stop);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
+    a.andi(r10, r9, (REFRESH - 1) as i16).brz(r10, flat);
     a.mov(r12, r6).mov(r13, r4);
     for transfer in 1..(NOISE_IN * 4 / 16384) {
         if transfer == TABLES * 4 / 16384 {
-            a.andi(r10, r9, REFRESH as i16).brz(r10, cached);
+            a.andi(r15, r9, REFRESH as i16).brz(r15, cached);
         }
         a.a(r12, r12, r8)
             .a(r13, r13, r8)
             .mfc_dma(r12, r0, r13, r8, r0, r2);
     }
     a.bind_label(cached).ila(r29, INPUT + (TABLES * 4) as u32);
-    a.andi(r10, r9, (REFRESH - 1) as i16)
-        .il(r34, OCTAVES as i16)
+    a.mov(r11, r92)
+        .il(r89, OCTAVES as i16)
+        .il(r90, PLANES as i16)
+        .il(r91, GRID as i16)
         .mov(r19, r6);
+    a.mfc_wait_tag(r1, r15).br(evaluate);
+
+    // Normal-noise tables have their own local-store range. A surface job
+    // can never evict the limit tables, even if the reply is late.
+    a.bind_label(flat).mfc_wait_tag(r1, r15);
+    a.lqd(r89, r6, 0)
+        .rotqbyi(r29, r89, 4)
+        .rotqbyi(r90, r89, 8)
+        .rotqbyi(r91, r89, 12);
+    a.ai(r19, r6, 16).il(r10, 1).il(r11, (FLAT_PAGE * 4) as i16);
+    a.andi(r15, r9, REFRESH as i16).brz(r15, evaluate);
+    a.ila(r13, (NOISE_IN * 4) as u32).a(r13, r4, r13);
+    a.mov(r12, r29).mov(r15, r89);
+    a.bind_label(upload)
+        .mfc_dma(r12, r0, r13, r92, r0, r2)
+        .a(r12, r12, r92)
+        .a(r13, r13, r92)
+        .ai(r15, r15, -1)
+        .brnz(r15, upload);
     a.mfc_wait_tag(r1, r15);
+    a.bind_label(evaluate).mov(r34, r89);
+    a.mpy(r73, r90, r91).mpy(r73, r73, r10);
     a.bind_label(octave)
         .mov(r35, r7)
         .mov(r16, r19)
-        .il(r31, PLANES as i16);
+        .mov(r31, r90);
     a.lqd(r23, r19, (AMP * 4) as i16);
     convert(&mut a, FESD, r23, r23);
-    a.a(r27, r29, r14).ceqi(r63, r34, OCTAVES as i16);
+    a.a(r27, r29, r14).ceq(r63, r34, r89);
     a.bind_label(z).lqd(r22, r16, (Z * 4) as i16);
     alpha(&mut a, r26, r22);
-    a.mov(r17, r19).il(r32, GRID as i16);
+    a.mov(r17, r19).mov(r32, r91);
     a.bind_label(x).lqd(r20, r17, (X * 4) as i16);
     alpha(&mut a, r24, r20);
     a.rotmi(r28, r20, -8).mov(r18, r19).mov(r33, r10);
@@ -139,14 +167,12 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.ai(r17, r17, 16).ai(r32, r32, -1).brnz(r32, x);
     a.ai(r16, r16, 16).ai(r31, r31, -1).brnz(r31, z);
     a.a(r19, r19, r11)
-        .a(r29, r29, r11)
+        .a(r29, r29, r92)
         .ai(r34, r34, -1)
         .brnz(r34, octave);
 
     // The PPU consumes only the valid words of the last quadword.
-    a.mpyi(r73, r10, (PLANES * GRID) as i16)
-        .ai(r73, r73, 3)
-        .rotmi(r73, r73, -2);
+    a.ai(r73, r73, 3).rotmi(r73, r73, -2);
     a.shli(r74, r73, 4).mov(r35, r7).mov(r36, r72);
     a.bind_label(pack);
     for (reg, offset) in [(r52, 0), (r53, 16), (r54, 32), (r55, 48)] {

@@ -437,9 +437,25 @@ impl SmearedPerlinNoise {
 
 #[cfg(target_vendor = "ps3")]
 pub mod spe {
-    use super::SmearedPerlinNoise;
+    use super::{Layer, NormalNoise, PerlinNoise, SmearedPerlinNoise, wrap};
 
     pub const GRADIENTS: &[[f32; 3]; 16] = &super::GRADIENTS;
+
+    impl NormalNoise {
+        pub fn layers(&self) -> &[Layer<PerlinNoise>] {
+            &self.stack.layers
+        }
+    }
+
+    impl PerlinNoise {
+        pub const fn permutations(&self) -> &[u8; 256] {
+            &self.perms
+        }
+
+        pub fn axis(position: f64, offset: f64) -> (i32, f32, f32) {
+            SmearedPerlinNoise::horizontal_axis(wrap(position) + offset)
+        }
+    }
 
     impl SmearedPerlinNoise {
         pub const fn permutations(&self) -> &[u8; 256] {

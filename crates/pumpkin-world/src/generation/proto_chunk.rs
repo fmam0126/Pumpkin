@@ -119,7 +119,12 @@ pub trait GenerationCache: HeightLimitView + BlockAccessor {
     }
 }
 
-const AIR_BLOCK: Block = Block::AIR;
+#[inline]
+#[must_use]
+pub fn surface_boundary(id: BlockStateId) -> bool {
+    let block = id.to_block_id();
+    block == Block::AIR || block == WATER_BLOCK || block == LAVA_BLOCK
+}
 
 #[derive(Clone)]
 pub struct StandardChunkFluidLevelSampler {
@@ -1768,13 +1773,22 @@ impl ProtoChunk {
         let has_frozen_ocean = surface_biomes.contains_biome(Biome::FROZEN_OCEAN.id)
             || surface_biomes.contains_biome(Biome::DEEP_FROZEN_OCEAN.id);
         let check_column_biome = has_eroded_badlands || has_frozen_ocean;
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        let surface = spe::SAMPLE_SURFACE
+            .get()
+            .and_then(|sample| sample(&terrain_cache.surface_noise, start_x, start_z));
 
-        for local_x in 0..16 {
+        let mut strip = |chunk: &mut Self,
+                         local_x: i32,
+                         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                         depths: Option<(&[u32], bool)>| {
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            let mut matched = true;
             for local_z in 0..16 {
                 let x = start_x + local_x;
                 let z = start_z + local_z;
 
-                let top_block = self.top_block_height_exclusive(local_x, local_z);
+                let top_block = chunk.top_block_height_exclusive(local_x, local_z);
 
                 let biome_y = if settings.legacy_random_source {
                     0
@@ -1783,7 +1797,7 @@ impl ProtoChunk {
                 };
 
                 let this_biome = check_column_biome.then(|| {
-                    let Some(id) = self.get_terrain_gen_biome_id_from_neighborhood(
+                    let Some(id) = chunk.get_terrain_gen_biome_id_from_neighborhood(
                         surface_biomes,
                         x,
                         biome_y,
@@ -1794,69 +1808,94 @@ impl ProtoChunk {
                     if id == Biome::ERODED_BADLANDS {
                         terrain_cache
                             .terrain_builder
-                            .place_badlands_pillar(self, x, z, top_block);
+                            .place_badlands_pillar(chunk, x, z, top_block);
                     }
                     id
                 });
 
-                let top_block = self.top_block_height_exclusive(local_x, local_z);
+                let top_block = chunk.top_block_height_exclusive(local_x, local_z);
 
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                if let Some(noise) = &surface {
+                    let index = local_z as usize * spe::SIDE + local_x as usize;
+                    context.init_with_noise(x, z, noise[index]);
+                } else {
+                    context.init_horizontal(x, z);
+                }
+                #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
                 context.init_horizontal(x, z);
 
                 let mut stone_depth_above = 0;
                 let mut min = i32::MAX;
                 let mut fluid_height = i32::MIN;
                 for y in (min_y as i32..=top_block).rev() {
-                    let pos = Vector3::new(x, y, z);
-                    let state_id = self.get_block_state(&pos);
-                    if state_id == BlockStateId::AIR {
-                        stone_depth_above = 0;
-                        fluid_height = i32::MIN;
-                        continue;
-                    }
-                    let state = state_id.to_state();
-                    if state.is_air() {
-                        stone_depth_above = 0;
-                        fluid_height = i32::MIN;
-                        continue;
-                    }
-                    if state.is_liquid() {
-                        if fluid_height == i32::MIN {
-                            fluid_height = y + 1;
+                    let mut scan = || {
+                        let pos = Vector3::new(x, y, z);
+                        let state_id = chunk.get_block_state(&pos);
+                        if state_id == BlockStateId::AIR {
+                            stone_depth_above = 0;
+                            fluid_height = i32::MIN;
+                            return None;
                         }
-                        continue;
-                    }
-                    if min >= y {
-                        min = WAY_BELOW_MIN_Y;
+                        let state = state_id.to_state();
+                        if state.is_air() {
+                            stone_depth_above = 0;
+                            fluid_height = i32::MIN;
+                            return None;
+                        }
+                        if state.is_liquid() {
+                            if fluid_height == i32::MIN {
+                                fluid_height = y + 1;
+                            }
+                            return None;
+                        }
+                        if min >= y {
+                            min = WAY_BELOW_MIN_Y;
 
-                        for search_y in (min_y as i32..y).rev() {
-                            let block_id = self
-                                .get_block_state(&Vector3::new(local_x, search_y, local_z))
-                                .to_block_id();
-
-                            if !(block_id != AIR_BLOCK
-                                && block_id != WATER_BLOCK
-                                && block_id != LAVA_BLOCK)
-                            {
-                                min = search_y + 1;
-                                break;
+                            for search_y in (min_y as i32..y).rev() {
+                                let id = chunk
+                                    .get_block_state(&Vector3::new(local_x, search_y, local_z));
+                                if surface_boundary(id) {
+                                    min = search_y + 1;
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    stone_depth_above += 1;
-                    let stone_depth_below = y - min + 1;
+                        stone_depth_above += 1;
+                        let stone_depth_below = y - min + 1;
+                        Some((stone_depth_above, stone_depth_below, fluid_height))
+                    };
+                    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                    let values = if let Some((words, check)) = depths {
+                        let result =
+                            spe::depth_at(words, local_z, y, i32::from(min_y), WAY_BELOW_MIN_Y);
+                        if check {
+                            let expected = scan();
+                            matched &= expected == result;
+                            expected
+                        } else {
+                            result
+                        }
+                    } else {
+                        scan()
+                    };
+                    #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+                    let values = scan();
+                    let Some((stone_depth_above, stone_depth_below, fluid_height)) = values else {
+                        continue;
+                    };
                     context.init_vertical(stone_depth_above, stone_depth_below, y, fluid_height);
 
                     let new_state = try_apply_material_rule(
                         generator.surface_rule,
-                        self,
+                        chunk,
                         &mut context,
                         surface_height_estimate_sampler,
                     );
 
                     if let Some(state) = new_state {
-                        self.set_block_state(x, y, z, state);
+                        chunk.set_block_state(x, y, z, state);
                     }
                 }
                 if let Some(this_biome) = this_biome
@@ -1866,7 +1905,7 @@ impl ProtoChunk {
                         estimate_surface_height(&mut context, surface_height_estimate_sampler);
 
                     terrain_cache.terrain_builder.place_iceberg(
-                        self,
+                        chunk,
                         Biome::from_id(this_biome).unwrap_or(&Biome::PLAINS),
                         x,
                         z,
@@ -1877,6 +1916,22 @@ impl ProtoChunk {
                     );
                 }
             }
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            {
+                matched
+            }
+        };
+        // Badlands pillars can change a column just before the scan.
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if !check_column_biome && let Some(run) = spe::SCAN_SURFACE.get() {
+            run(self, &mut strip);
+            return;
+        }
+        for x in 0..i32::from(CHUNK_DIM) {
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            strip(self, x, None);
+            #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+            strip(self, x);
         }
     }
 

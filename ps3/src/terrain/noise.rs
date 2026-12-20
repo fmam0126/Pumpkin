@@ -1,9 +1,12 @@
-use super::{NOISE, NOISE_WORKERS, layout::*};
+use super::{NOISE, NOISE_WORKERS, SURFACE_STATS, layout::*};
 use pumpkin_util::noise::{
-    perlin::{Noise, spe::GRADIENTS},
+    perlin::{Noise, PerlinNoise, spe::GRADIENTS},
     volume::DensityVolume,
 };
-use pumpkin_world::generation::noise::spe::LimitFields;
+use pumpkin_world::generation::noise::{
+    perlin::DoublePerlinNoiseSampler,
+    spe::{LimitFields, SIDE, SurfaceNoise},
+};
 
 // Byte offsets for SHUFB from [x, y, z, z-1] and its negation. Each Perlin
 // gradient selects exactly two signed components, one per mask byte.
@@ -44,25 +47,38 @@ fn axis(out: &mut [u32], key: u32, relative: f32, alpha: f32) {
     ]);
 }
 
+fn build_table(table: &mut [u32; PAGE], p: &[u8; PERM]) {
+    for i in 0..PERM {
+        let a = u32::from(p[i]);
+        let b = u32::from(p[(i + 1) & 255]);
+        table[i] = (a << 8) | b;
+        table[GRAD + i] = (NEAR[(a & 15) as usize] << 16) | FAR[(b & 15) as usize];
+    }
+}
+
 #[repr(C)]
 pub(super) struct Input {
     coordinates: [[u32; PAGE]; OCTAVES],
     tables: [[u32; PAGE]; OCTAVES],
+    upload: [[u32; PAGE]; FLAT_LAYERS],
     // Match the exact permutations, even if a new sampler reuses an old address.
     keys: [[u8; PERM]; OCTAVES],
     resident: bool,
+    flat_keys: [[u8; PERM]; SURFACE_LAYERS],
 }
 
 impl Input {
     pub const EMPTY: Self = Self {
         coordinates: [[0; PAGE]; OCTAVES],
         tables: [[0; PAGE]; OCTAVES],
+        upload: [[0; PAGE]; FLAT_LAYERS],
         keys: [[0; PERM]; OCTAVES],
         resident: false,
+        flat_keys: [[0; PERM]; SURFACE_LAYERS],
     };
 }
 
-const _: () = assert!(std::mem::offset_of!(Input, keys) == NOISE_IN * 4);
+const _: () = assert!(std::mem::offset_of!(Input, upload) == NOISE_IN * 4);
 
 fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
     let volume = job.volume;
@@ -76,12 +92,7 @@ fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
         if !input.resident || input.keys[index] != *p {
             refresh = true;
             input.keys[index] = *p;
-            for i in 0..PERM {
-                let a = u32::from(p[i]);
-                let b = u32::from(p[(i + 1) & 255]);
-                table[i] = (a << 8) | b;
-                table[GRAD + i] = (NEAR[(a & 15) as usize] << 16) | FAR[(b & 15) as usize];
-            }
+            build_table(table, p);
         }
         page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
         for x in 0..GRID {
@@ -106,6 +117,104 @@ fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
     // Only available() can admit the next command, after the matching reply.
     input.resident = true;
     volume.size_y as u8 | if refresh { REFRESH } else { 0 }
+}
+
+struct Plane {
+    x: [f64; SIDE],
+    z: [f64; SIDE],
+    rows: usize,
+}
+
+impl Plane {
+    fn prepare(&self, noise: &DoublePerlinNoiseSampler, input: &mut Input) -> Option<u8> {
+        let layers = noise.normal().layers();
+        if layers.is_empty() || layers.len() > SURFACE_LAYERS {
+            return None;
+        }
+        let refresh = layers
+            .iter()
+            .zip(&input.flat_keys)
+            .any(|(layer, key)| layer.noise.permutations() != key);
+        let (header, axes) = input.coordinates.as_flattened_mut().split_at_mut(4);
+        header.copy_from_slice(&[
+            layers.len() as u32,
+            FLAT_CACHE as u32,
+            self.rows as u32,
+            SIDE as u32,
+        ]);
+        for (i, (layer, page)) in layers
+            .iter()
+            .zip(axes.as_chunks_mut::<FLAT_PAGE>().0)
+            .enumerate()
+        {
+            let n = &layer.noise;
+            let p = n.permutations();
+            if refresh {
+                input.flat_keys[i] = *p;
+                build_table(&mut input.upload[i], p);
+            }
+            page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
+            let (y, rel, alpha) = PerlinNoise::axis(0.0, n.offset_y);
+            axis(&mut page[Y..], y as u32, rel, alpha);
+            for (x, &coordinate) in self.x.iter().enumerate() {
+                let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_x);
+                let pair =
+                    u32::from_be_bytes([0, 0, p[(k & 255) as usize], p[((k + 1) & 255) as usize]]);
+                axis(&mut page[X + x * 4..], pair, rel, alpha);
+            }
+            for (z, &coordinate) in self.z[..self.rows].iter().enumerate() {
+                let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_z);
+                axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
+            }
+        }
+        Some(if refresh { REFRESH } else { 0 })
+    }
+}
+
+pub(super) fn surface(noise: &DoublePerlinNoiseSampler, x: i32, z: i32) -> Option<SurfaceNoise> {
+    const ROWS: usize = SIDE / 2;
+    const BAND: usize = SIDE * ROWS;
+    let plane = Plane {
+        x: std::array::from_fn(|i| f64::from(x + i as i32)),
+        z: std::array::from_fn(|i| f64::from(z + i as i32)),
+        rows: ROWS,
+    };
+    let mut worker = NOISE.iter().find_map(|slot| {
+        let mut worker = slot.try_lock().ok()?;
+        worker.available().then_some(worker)
+    })?;
+    let command = plane.prepare(noise, &mut worker.input)?;
+    if !worker.submit_as(command, &SURFACE_STATS) {
+        return None;
+    }
+    let mut output = [0.0; SIDE * SIDE];
+    let fill = |values: &mut [f32], start: usize| {
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = noise.sample(plane.x[i % SIDE], 0.0, plane.z[start + i / SIDE]);
+        }
+    };
+    fill(&mut output[BAND..], ROWS);
+    let first = &mut output[..BAND];
+    if !worker.finish(|data, check| {
+        if check {
+            fill(first, 0);
+            if first.iter().zip(data).any(|(v, &bits)| v.to_bits() != bits) {
+                return None;
+            }
+        } else {
+            for (v, &bits) in first.iter_mut().zip(data) {
+                *v = f32::from_bits(bits);
+                if !v.is_finite() {
+                    fill(first, 0);
+                    return None;
+                }
+            }
+        }
+        Some(BAND)
+    }) {
+        fill(first, 0);
+    }
+    Some(output)
 }
 
 pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut dyn FnMut()) {

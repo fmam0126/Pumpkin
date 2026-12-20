@@ -11,14 +11,23 @@ pub const PLANES: usize = 4;
 pub const MAX_Y: usize = MAX_CELLS_Y + 1;
 pub const REFRESH: u8 = 0x80;
 pub const X: usize = 0;
-pub const Z: usize = X + GRID * 4;
-pub const AMP: usize = Z + PLANES * 4;
+pub const Z: usize = X + WIDTH * 4;
+pub const AMP: usize = Z + WIDTH * 4;
 pub const Y: usize = AMP + 4;
 pub const TABLES: usize = PAGE * OCTAVES;
 pub const NOISE_IN: usize = TABLES * 2;
 pub const NOISE_OUT: usize = (GRID * PLANES * MAX_Y).next_multiple_of(4);
 const _: () = assert!(Y + MAX_Y * 4 <= PAGE);
 const _: () = assert!(GRAD + PERM == PAGE && MAX_Y < REFRESH as usize);
+
+// A zero height selects ordinary Perlin noise at a constant Y. The first
+// quadword gives the layer count, local table address, rows and columns.
+pub const FLAT_PAGE: usize = Y + 4;
+pub const FLAT_LAYERS: usize = 20;
+pub const FLAT_CACHE: usize = 0x20000;
+pub const SURFACE_LAYERS: usize = 8;
+const _: () = assert!((4 + FLAT_PAGE * FLAT_LAYERS) * 4 <= 16384);
+const _: () = assert!(FLAT_CACHE + SURFACE_LAYERS * PAGE * 4 <= 256 * 1024);
 
 // Four Z planes per batch. The first DMA reads the 128-byte parameter header.
 pub const BLOCK_PLANES: usize = 4;
@@ -27,3 +36,11 @@ pub const MAX_HEIGHT: usize = MAX_CELLS_Y * CELL_Y;
 pub const ROW_UNIT: usize = CELL_Y;
 pub const HEADER: usize = 32;
 pub const CELLS: usize = COLUMNS * MAX_HEIGHT;
+
+// Low seven bits carry height in ROW_UNITs. The high bit selects a surface strip.
+pub const SCAN: u8 = 0x80;
+pub const FIELD_BITS: i8 = 10;
+pub const SOLID: u32 = 2;
+pub const LIQUID: u32 = 1;
+pub const BOUNDARY: u32 = 4;
+const _: () = assert!(MAX_HEIGHT < 1 << FIELD_BITS && MAX_HEIGHT / ROW_UNIT < SCAN as usize);

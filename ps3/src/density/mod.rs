@@ -305,7 +305,7 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
         "1" => 1,
         "2" | "verify" => LANES,
         #[cfg(feature = "terrain")]
-        "noise" | "blocks" | "both" => LANES,
+        "noise" | "blocks" | "both" | "surface" | "all" => LANES,
         _ => return Err("invalid density-mode.txt".into()),
     };
     Ok(Mode {
@@ -313,8 +313,9 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
         verify: name == "verify",
         #[cfg(feature = "terrain")]
         extra: crate::terrain::Kernels {
-            noise: matches!(name, "noise" | "both" | "verify"),
-            blocks: matches!(name, "blocks" | "both" | "verify"),
+            noise: matches!(name, "noise" | "both" | "surface" | "all" | "verify"),
+            blocks: matches!(name, "blocks" | "both" | "surface" | "all" | "verify"),
+            surface: matches!(name, "surface" | "all" | "verify"),
         },
     })
 }

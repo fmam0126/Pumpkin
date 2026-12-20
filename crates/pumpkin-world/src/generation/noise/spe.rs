@@ -1,6 +1,7 @@
 //! Optional PS3 generation kernels. All callbacks finish on the generation thread.
 
-use super::{BlockStateSampler, ChunkNoiseGenerator};
+use super::{BlockStateSampler, ChunkNoiseGenerator, perlin::DoublePerlinNoiseSampler};
+use crate::generation::proto_chunk::ProtoChunk;
 use pumpkin_data::{Block, BlockState, BlockStateId};
 use pumpkin_util::noise::{
     perlin::{NoiseStack, SmearedPerlinNoise},
@@ -19,6 +20,42 @@ type SampleNoise = fn(&LimitFields<'_>, [&mut [f32]; 2], &mut dyn FnMut());
 
 /// Evaluate both limit fields and invoke the PPU's main field sampler exactly once.
 pub static SAMPLE_NOISE: OnceLock<SampleNoise> = OnceLock::new();
+
+pub const SIDE: usize = super::CHUNK_DIM as usize;
+pub type SurfaceNoise = [f32; SIDE * SIDE];
+type SampleSurface = fn(&DoublePerlinNoiseSampler, i32, i32) -> Option<SurfaceNoise>;
+
+/// Column inputs only. Randomness and material evaluation remain in their original order.
+pub static SAMPLE_SURFACE: OnceLock<SampleSurface> = OnceLock::new();
+
+pub const DEPTH_BITS: u32 = 10;
+pub type VisitStrip<'a> = dyn FnMut(&mut ProtoChunk, i32, Option<(&[u32], bool)>) -> bool + 'a;
+type ScanSurface = fn(&mut ProtoChunk, &mut VisitStrip<'_>);
+
+/// One strip spans every Z at a single X. Zero marks air or liquid.
+pub static SCAN_SURFACE: OnceLock<ScanSurface> = OnceLock::new();
+
+pub(crate) fn depth_at(
+    words: &[u32],
+    local_z: i32,
+    y: i32,
+    bottom: i32,
+    unbounded: i32,
+) -> Option<(i32, i32, i32)> {
+    const MASK: u32 = (1 << DEPTH_BITS) - 1;
+    let packed = *words.get((y - bottom) as usize * SIDE + local_z as usize)?;
+    if packed == 0 {
+        return None;
+    }
+    let above = (packed & MASK) as i32;
+    let below = ((packed >> DEPTH_BITS) & MASK) as i32;
+    let fluid = (packed >> (2 * DEPTH_BITS)) as i32;
+    Some((
+        above,
+        if below == 0 { y - unbounded + 1 } else { below },
+        if fluid == 0 { i32::MIN } else { bottom + fluid },
+    ))
+}
 
 pub struct BlockJob<'a> {
     pub density: &'a [f32],

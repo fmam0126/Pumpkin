@@ -12,6 +12,11 @@ pub struct DoublePerlinNoiseSampler {
 }
 
 impl DoublePerlinNoiseSampler {
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub const fn normal(&self) -> &NormalNoise {
+        &self.noise
+    }
+
     #[must_use]
     pub const fn max_value(&self) -> f32 {
         self.noise.max_value()
