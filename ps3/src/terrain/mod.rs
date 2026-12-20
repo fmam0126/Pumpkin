@@ -80,6 +80,8 @@ struct Totals {
     checked: u64,
     late: u32,
     failed: u32,
+    hits: u64,
+    uploads: u64,
 }
 
 struct Meter {
@@ -99,6 +101,8 @@ impl Meter {
                 checked: 0,
                 late: 0,
                 failed: 0,
+                hits: 0,
+                uploads: 0,
             }),
         }
     }
@@ -110,6 +114,7 @@ impl Meter {
             checked,
             late,
             failed,
+            ..
         } = *self.totals.lock();
         let _ = write!(text, "SPE  {}", self.name);
         if self.bit == NOISE_STATS.bit || self.bit == BLOCK_STATS.bit {
@@ -146,16 +151,21 @@ pub fn write_status(text: &mut String) {
     let climate = [&TEMP_STATS, &HUMID_STATS, &LAND_STATS].map(|m| *m.totals.lock());
     let _ = writeln!(
         text,
-        "SPE  used/chk surf {}/{} depth {}/{}",
-        surface.used, surface.checked, depth.used, depth.checked
+        "SPE  surf {}/{} depth {}/{} | {} late {} fail",
+        surface.used,
+        surface.checked,
+        depth.used,
+        depth.checked,
+        surface.late + depth.late,
+        surface.failed + depth.failed
     );
     let _ = writeln!(
         text,
-        "SPE  climate {}/{} | {} late {} fail",
+        "SPE  climate {}/{} used/chk | {} late {} fail",
         climate.iter().map(|t| t.used).sum::<u64>(),
         climate.iter().map(|t| t.checked).sum::<u64>(),
-        climate.iter().map(|t| t.late).sum::<u32>() + surface.late + depth.late,
-        climate.iter().map(|t| t.failed).sum::<u32>() + surface.failed + depth.failed
+        climate.iter().map(|t| t.late).sum::<u32>(),
+        climate.iter().map(|t| t.failed).sum::<u32>()
     );
     let sky = *SKY_STATS.totals.lock();
     let pack = PACK_STATS.each_ref().map(|m| *m.totals.lock());
@@ -168,6 +178,15 @@ pub fn write_status(text: &mut String) {
         pack.iter().map(|t| t.checked).sum::<u64>(),
         pack.iter().map(|t| t.late).sum::<u32>() + sky.late,
         pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
+    );
+    let noise = *NOISE_STATS.totals.lock();
+    let _ = writeln!(
+        text,
+        "SPE  tables hits/uploads | limit {}/{} flat {}/{}",
+        noise.hits,
+        noise.uploads,
+        surface.hits + climate.iter().map(|t| t.hits).sum::<u64>(),
+        surface.uploads + climate.iter().map(|t| t.uploads).sum::<u64>()
     );
     // The framebuffer draws the reserved header rows. The TTY also gets
     // individual counts, including on displays with only 18 text rows.
@@ -290,6 +309,20 @@ impl<T, const N: usize> Worker<T, N> {
 
     fn submit(&mut self, arg: u8) -> bool {
         self.submit_as(arg, self.primary)
+    }
+
+    fn submit_noise(&mut self, arg: u8, meter: &'static Meter) -> bool {
+        if !self.submit_as(arg, meter) {
+            return false;
+        }
+        if arg & layout::REFRESH != 0 {
+            // A new permutation set needs its own first usable comparison.
+            self.checked &= !meter.bit;
+            meter.totals.lock().uploads += 1;
+        } else {
+            meter.totals.lock().hits += 1;
+        }
+        true
     }
 
     fn submit_as(&mut self, arg: u8, meter: &'static Meter) -> bool {

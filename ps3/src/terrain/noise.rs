@@ -217,7 +217,7 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
     let Some(command) = plane.prepare(noise, &mut worker.input) else {
         return false;
     };
-    if !worker.submit_as(command, meter) {
+    if !worker.submit_noise(command, meter) {
         return false;
     }
     let fill = |values: &mut [f32], start: usize| {
@@ -277,7 +277,9 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
             return None;
         }
         let command = prepare(job, &mut worker.input, i);
-        worker.submit(command).then_some(worker)
+        worker
+            .submit_noise(command, &super::NOISE_STATS)
+            .then_some(worker)
     });
     main();
     let band = GRID * PLANES * volume.size_y;
