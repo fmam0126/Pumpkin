@@ -30,6 +30,44 @@ impl fmt::Display for Timing {
 }
 
 #[derive(Default)]
+pub struct PlacementProbe {
+    pub calls: u32,
+    pub timed: Timing,
+}
+
+impl PlacementProbe {
+    pub fn start(&mut self) -> Option<(&mut Timing, Instant)> {
+        // A prime interval avoids consistently sampling the same Y in every column.
+        const STRIDE: u32 = 127;
+        self.calls += 1;
+        self.calls
+            .is_multiple_of(STRIDE)
+            .then(|| (&mut self.timed, Instant::now()))
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.calls += other.calls;
+        self.timed.count += other.timed.count;
+        self.timed.elapsed += other.timed.elapsed;
+    }
+}
+
+#[derive(Default)]
+pub struct PlacementProfile {
+    pub solid: PlacementProbe,
+    pub aquifer: PlacementProbe,
+    pub writes: PlacementProbe,
+}
+
+impl PlacementProfile {
+    pub fn merge(&mut self, other: &Self) {
+        self.solid.merge(&other.solid);
+        self.aquifer.merge(&other.aquifer);
+        self.writes.merge(&other.writes);
+    }
+}
+
+#[derive(Default)]
 pub struct Generation {
     pub total: Timing,
     pub structures: Timing,
@@ -45,6 +83,7 @@ pub struct Generation {
     pub veins: Timing,
     pub interpolation: Timing,
     pub placement: Timing,
+    pub placement_profile: PlacementProfile,
 }
 
 #[derive(Default)]

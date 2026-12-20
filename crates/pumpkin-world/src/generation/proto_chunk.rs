@@ -1619,7 +1619,17 @@ impl ProtoChunk {
                         let block_state = sample();
                         // Noise is the first stage to place blocks, so air is already there.
                         if block_state.id != BlockStateId::AIR {
+                            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                            let probe = sampler
+                                .state_sampler
+                                .profile
+                                .as_mut()
+                                .and_then(|p| p.writes.start());
                             self.set_block_state(block_x, block_y, block_z, block_state);
+                            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                            if let Some((time, start)) = probe {
+                                time.record(start.elapsed());
+                            }
                         }
                     }
                 }
@@ -1637,7 +1647,13 @@ impl ProtoChunk {
         #[cfg(target_vendor = "ps3")]
         {
             let elapsed = placement.elapsed();
-            pumpkin_util::ps3_metrics::record_generation(|g| g.placement.record(elapsed));
+            pumpkin_util::ps3_metrics::record_generation(|g| {
+                g.placement.record(elapsed);
+                #[cfg(feature = "ps3-terrain")]
+                if let Some(profile) = noise_sampler.state_sampler.profile.take() {
+                    g.placement_profile.merge(&profile);
+                }
+            });
         }
     }
 

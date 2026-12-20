@@ -168,6 +168,7 @@ type PlaceBlocks = fn(&BlockJob<'_>, &mut Place<'_>);
 
 /// The PS3 runtime passes bands to the PPU in the original generation order.
 pub static PLACE_BLOCKS: OnceLock<PlaceBlocks> = OnceLock::new();
+pub static PROFILE_PLACEMENT: OnceLock<()> = OnceLock::new();
 
 pub(crate) struct Decisions<'a> {
     ids: &'a [u32],
@@ -209,6 +210,9 @@ pub(crate) fn place_blocks<'a>(
     default: &'static BlockState,
     mut place: impl FnMut(&mut ChunkNoiseGenerator<'a>, Range<usize>, Option<&mut Decisions<'_>>),
 ) {
+    if PROFILE_PLACEMENT.get().is_some() {
+        sampler.state_sampler.profile = Some(Default::default());
+    }
     let volume = *sampler.volume();
     let Some(run) = PLACE_BLOCKS.get().filter(|_| {
         volume.is_block_step()

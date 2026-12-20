@@ -168,7 +168,7 @@ impl Display {
             #[cfg(any(feature = "spe", feature = "density"))]
             self.status.push_str(&crate::spe::status());
             #[cfg(feature = "terrain")]
-            crate::terrain::write_status(&mut self.status);
+            crate::terrain::write_status(&mut self.status, &sample.generation.placement_profile);
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
         }
@@ -269,7 +269,7 @@ fn draw(back: &Framebuffer, cols: usize, status: &str, lines: Option<&VecDeque<S
     let body = lines.into_iter().flatten().map(String::as_str);
     for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {
-            Some("TICK" | "MEM" | "GEN" | "DENS" | "SPE") => [109, 200, 255],
+            Some("TICK" | "MEM" | "GEN" | "DENS" | "SPE" | "PPU") => [109, 200, 255],
             Some("WARN") => [255, 193, 90],
             Some("ERROR") => [255, 105, 97],
             Some("INFO") => [105, 217, 163],

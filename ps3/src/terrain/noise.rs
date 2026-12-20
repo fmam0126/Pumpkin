@@ -241,7 +241,8 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
     let Some(command) = plane.prepare(noise, &mut worker.input) else {
         return false;
     };
-    if !worker.submit_noise(command, meter, 0) {
+    let band = output.len() / 2;
+    if !worker.submit_noise(command, meter, 0, band) {
         return false;
     }
     let fill = |values: &mut [f32], start: usize| {
@@ -255,7 +256,6 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
             *value = noise.sample(plane.x[xi], 0.0, plane.z[zi]);
         }
     };
-    let band = output.len() / 2;
     let (first, second) = output.split_at_mut(band);
     fill(second, band);
     if !worker.finish(|data, check| {
@@ -302,7 +302,7 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
         }
         let command = prepare(job, &mut worker.input, i);
         worker
-            .submit_noise(command, &super::NOISE_STATS, 0)
+            .submit_noise(command, &super::NOISE_STATS, 0, out[i].len())
             .then_some(worker)
     });
     main();
@@ -417,6 +417,7 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
     {
         return false;
     }
+    let plane = GRID * v.size_y;
     let pending = std::array::from_fn::<_, NOISE_WORKERS, _>(|i| {
         let mut worker = NOISE[i].try_lock().ok()?;
         if !worker.available() {
@@ -424,7 +425,7 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
         }
         let arg = prepare_caves(job, &mut worker.input, i * CAVE_PLANES)?;
         worker
-            .submit_noise(arg, &CAVE_STATS, job.field)
+            .submit_noise(arg, &CAVE_STATS, job.field, CAVE_PLANES * plane)
             .then_some(worker)
     });
     if pending.iter().all(Option::is_none) {
@@ -440,7 +441,6 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
         job.sampler
             .add_to_volume(dst, &region, job.xz_scale, job.y_scale, 1.0);
     };
-    let plane = GRID * v.size_y;
     let split = NOISE_WORKERS * CAVE_PLANES;
     let (bands, tail) = buffer.split_at_mut(split * plane);
     fill(tail, split, GRID - split);

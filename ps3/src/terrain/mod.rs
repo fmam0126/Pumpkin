@@ -6,9 +6,11 @@ mod noise;
 
 use crate::mailbox::{Mailbox, STALLED};
 use ps3::spu::DmaBuf;
+use pumpkin_util::ps3_metrics::{PlacementProbe, PlacementProfile};
 use pumpkin_world::chunk::palette::spe::PACK_INDEXED;
 use pumpkin_world::generation::noise::spe::{
-    PLACE_BLOCKS, SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
+    PLACE_BLOCKS, PROFILE_PLACEMENT, SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE,
+    SCAN_SURFACE,
 };
 use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
@@ -23,6 +25,7 @@ pub struct Kernels {
     pub blocks: bool,
     pub surface: bool,
     pub caves: bool,
+    pub profile: bool,
     pub climate: bool,
     pub light: bool,
     pub pack: bool,
@@ -34,6 +37,10 @@ impl Kernels {
     }
 
     pub fn start(&self, verify: bool) {
+        if self.profile {
+            let _ = PROFILE_PLACEMENT.set(());
+            tracing::info!("PPU block placement profiling enabled");
+        }
         if self.noise {
             for slot in &NOISE {
                 let mut worker = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,6 +87,7 @@ struct Totals {
     active: u32,
     used: u64,
     checked: u64,
+    sent: u64,
     late: u32,
     failed: u32,
     hits: u64,
@@ -101,6 +109,7 @@ impl Meter {
                 active: 0,
                 used: 0,
                 checked: 0,
+                sent: 0,
                 late: 0,
                 failed: 0,
                 hits: 0,
@@ -147,7 +156,7 @@ static PACK_STATS: [Meter; 5] = [
     Meter::new("pack8", 12),
 ];
 
-pub fn write_status(text: &mut String) {
+pub fn write_status(text: &mut String, profile: &PlacementProfile) {
     NOISE_STATS.write(text);
     BLOCK_STATS.write(text);
     let surface = *SURFACE_STATS.totals.lock();
@@ -175,20 +184,46 @@ pub fn write_status(text: &mut String) {
     } else {
         CAVE_STATS.write(text);
     }
-    let sky = *SKY_STATS.totals.lock();
-    let pack = PACK_STATS.each_ref().map(|m| *m.totals.lock());
-    let _ = writeln!(
-        text,
-        "SPE  sky {}/{} pack {}/{} | {} late {} fail",
-        sky.used,
-        sky.checked,
-        pack.iter().map(|t| t.used).sum::<u64>(),
-        pack.iter().map(|t| t.checked).sum::<u64>(),
-        pack.iter().map(|t| t.late).sum::<u32>() + sky.late,
-        pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
-    );
     let noise = *NOISE_STATS.totals.lock();
     let caves = *CAVE_STATS.totals.lock();
+    if PROFILE_PLACEMENT.get().is_some() {
+        let ns = |p: &PlacementProbe| {
+            p.timed
+                .elapsed
+                .as_nanos()
+                .checked_div(u128::from(p.timed.count))
+                .unwrap_or_default()
+        };
+        let _ = writeln!(
+            text,
+            "PPU  ns/sample solid {} aquifer {} write {}",
+            ns(&profile.solid),
+            ns(&profile.aquifer),
+            ns(&profile.writes)
+        );
+    } else if SCAN_SKY.get().is_some() || PACK_INDEXED.get().is_some() {
+        let sky = *SKY_STATS.totals.lock();
+        let pack = PACK_STATS.each_ref().map(|m| *m.totals.lock());
+        let _ = writeln!(
+            text,
+            "SPE  sky {}/{} pack {}/{} | {} late {} fail",
+            sky.used,
+            sky.checked,
+            pack.iter().map(|t| t.used).sum::<u64>(),
+            pack.iter().map(|t| t.checked).sum::<u64>(),
+            pack.iter().map(|t| t.late).sum::<u32>() + sky.late,
+            pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
+        );
+    } else {
+        // A timely reply can still arrive after the PPU computed some planes.
+        let share = |t: &Totals| (t.used * 100).checked_div(t.sent).unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "SPE  samples used/sent | limit {}% caves {}%",
+            share(&noise),
+            share(&caves)
+        );
+    }
     let _ = writeln!(
         text,
         "SPE  tables hits/uploads | limit {}/{} flat {}/{} caves {}/{}",
@@ -201,6 +236,18 @@ pub fn write_status(text: &mut String) {
     );
     // The framebuffer draws the reserved header rows. The TTY also gets
     // individual counts, including on displays with only 18 text rows.
+    if PROFILE_PLACEMENT.get().is_some() {
+        let _ = writeln!(
+            text,
+            "PPU  calls/samples solid {}/{} aquifer {}/{} write {}/{}",
+            profile.solid.calls,
+            profile.solid.timed.count,
+            profile.aquifer.calls,
+            profile.aquifer.timed.count,
+            profile.writes.calls,
+            profile.writes.timed.count
+        );
+    }
     SURFACE_STATS.write(text);
     DEPTH_STATS.write(text);
     TEMP_STATS.write(text);
@@ -328,17 +375,25 @@ impl<T, const N: usize> Worker<T, N> {
         self.submit_as(arg, self.primary)
     }
 
-    fn submit_noise(&mut self, arg: u8, meter: &'static Meter, field: usize) -> bool {
+    fn submit_noise(
+        &mut self,
+        arg: u8,
+        meter: &'static Meter,
+        field: usize,
+        samples: usize,
+    ) -> bool {
         if !self.submit_as(arg, meter) {
             return false;
         }
         self.check_bit <<= field;
+        let mut totals = meter.totals.lock();
+        totals.sent += samples as u64;
         if arg & layout::REFRESH != 0 {
             // A new permutation set needs its own first usable comparison.
             self.checked &= !self.check_bit;
-            meter.totals.lock().uploads += 1;
+            totals.uploads += 1;
         } else {
-            meter.totals.lock().hits += 1;
+            totals.hits += 1;
         }
         true
     }

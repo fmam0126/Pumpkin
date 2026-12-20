@@ -81,12 +81,18 @@ impl BlockStateSampler {
 
 pub struct ChainedBlockStateSampler {
     pub(crate) samplers: Box<[BlockStateSampler]>,
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(crate) profile: Option<pumpkin_util::ps3_metrics::PlacementProfile>,
 }
 
 impl ChainedBlockStateSampler {
     #[must_use]
     pub const fn new(samplers: Box<[BlockStateSampler]>) -> Self {
-        Self { samplers }
+        Self {
+            samplers,
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            profile: None,
+        }
     }
 
     fn sample(
@@ -99,14 +105,25 @@ impl ChainedBlockStateSampler {
         height_estimator: &mut SurfaceHeightEstimateSampler,
     ) -> Option<&'static BlockState> {
         for sampler in &mut self.samplers {
-            if let Some(state) = sampler.sample(
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            let probe = self.profile.as_mut().and_then(|p| match sampler {
+                BlockStateSampler::Aquifer(_) if density > 0.0 => p.solid.start(),
+                BlockStateSampler::Aquifer(_) => p.aquifer.start(),
+                BlockStateSampler::Ore(_) => None,
+            });
+            let state = sampler.sample(
                 router,
                 ore_random_deriver,
                 pos,
                 density,
                 veins,
                 height_estimator,
-            ) {
+            );
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            if let Some((time, start)) = probe {
+                time.record(start.elapsed());
+            }
+            if let Some(state) = state {
                 return Some(state);
             }
         }
