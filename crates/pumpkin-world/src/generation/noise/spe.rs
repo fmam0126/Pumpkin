@@ -28,6 +28,23 @@ type SampleSurface = fn(&DoublePerlinNoiseSampler, i32, i32) -> Option<SurfaceNo
 /// Column inputs only. Randomness and material evaluation remain in their original order.
 pub static SAMPLE_SURFACE: OnceLock<SampleSurface> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+pub enum ClimateField {
+    Temperature,
+    Humidity,
+    Continentalness,
+}
+
+pub struct ClimateBatch<'a> {
+    pub field: ClimateField,
+    pub sampler: &'a DoublePerlinNoiseSampler,
+    pub x: [f64; SIDE],
+    pub z: [f64; SIDE],
+}
+
+type SampleClimate = fn(ClimateBatch<'_>, &mut [f32]) -> bool;
+pub static SAMPLE_CLIMATE: OnceLock<SampleClimate> = OnceLock::new();
+
 pub const DEPTH_BITS: u32 = 10;
 pub type VisitStrip<'a> = dyn FnMut(&mut ProtoChunk, i32, Option<(&[u32], bool)>) -> bool + 'a;
 type ScanSurface = fn(&mut ProtoChunk, &mut VisitStrip<'_>);

@@ -25,9 +25,12 @@ const _: () = assert!(GRAD + PERM == PAGE && MAX_Y < REFRESH as usize);
 pub const FLAT_PAGE: usize = Y + 4;
 pub const FLAT_LAYERS: usize = 20;
 pub const FLAT_CACHE: usize = 0x20000;
-pub const SURFACE_LAYERS: usize = 8;
+// Surface, temperature and humidity have independent short stacks.
+// Continentalness gets a full stack. Unsupported sizes stay on the PPU.
+pub const SHORT_STACK: usize = 8;
+pub const CACHE_PAGES: usize = 3 * SHORT_STACK + FLAT_LAYERS;
 const _: () = assert!((4 + FLAT_PAGE * FLAT_LAYERS) * 4 <= 16384);
-const _: () = assert!(FLAT_CACHE + SURFACE_LAYERS * PAGE * 4 <= 256 * 1024);
+const _: () = assert!(FLAT_CACHE + CACHE_PAGES * PAGE * 4 <= 256 * 1024);
 
 // Four Z planes per batch. The first DMA reads the 128-byte parameter header.
 pub const BLOCK_PLANES: usize = 4;

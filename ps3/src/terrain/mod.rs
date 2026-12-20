@@ -7,7 +7,7 @@ mod noise;
 use crate::mailbox::{Mailbox, STALLED};
 use ps3::spu::DmaBuf;
 use pumpkin_world::generation::noise::spe::{
-    PLACE_BLOCKS, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
+    PLACE_BLOCKS, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
 
@@ -21,6 +21,7 @@ pub struct Kernels {
     pub noise: bool,
     pub blocks: bool,
     pub surface: bool,
+    pub climate: bool,
 }
 
 impl Kernels {
@@ -38,6 +39,9 @@ impl Kernels {
                 let _ = SAMPLE_NOISE.set(noise::sample);
                 if self.surface {
                     let _ = SAMPLE_SURFACE.set(noise::surface);
+                }
+                if self.climate {
+                    let _ = SAMPLE_CLIMATE.set(noise::climate);
                 }
             }
         }
@@ -59,6 +63,7 @@ impl Kernels {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Totals {
     active: u32,
     used: u64,
@@ -96,15 +101,13 @@ impl Meter {
             late,
             failed,
         } = *self.totals.lock();
-        let workers = if self.bit == NOISE_STATS.bit || self.bit == BLOCK_STATS.bit {
-            format!(" {active}")
-        } else {
-            String::new()
-        };
+        let _ = write!(text, "SPE  {}", self.name);
+        if self.bit == NOISE_STATS.bit || self.bit == BLOCK_STATS.bit {
+            let _ = write!(text, " {active}");
+        }
         let _ = writeln!(
             text,
-            "SPE  {}{workers} | {used} used {checked} chk {late} late {failed} fail",
-            self.name
+            " | {used} used {checked} chk {late} late {failed} fail"
         );
     }
 }
@@ -113,12 +116,36 @@ static NOISE_STATS: Meter = Meter::new("noise", 0);
 static BLOCK_STATS: Meter = Meter::new("blocks", 1);
 static SURFACE_STATS: Meter = Meter::new("surface", 2);
 static DEPTH_STATS: Meter = Meter::new("depth", 3);
+static TEMP_STATS: Meter = Meter::new("temp", 4);
+static HUMID_STATS: Meter = Meter::new("humidity", 5);
+static LAND_STATS: Meter = Meter::new("land", 6);
 
 pub fn write_status(text: &mut String) {
     NOISE_STATS.write(text);
     BLOCK_STATS.write(text);
+    let surface = *SURFACE_STATS.totals.lock();
+    let depth = *DEPTH_STATS.totals.lock();
+    let climate = [&TEMP_STATS, &HUMID_STATS, &LAND_STATS].map(|m| *m.totals.lock());
+    let _ = writeln!(
+        text,
+        "SPE  used/chk surf {}/{} depth {}/{}",
+        surface.used, surface.checked, depth.used, depth.checked
+    );
+    let _ = writeln!(
+        text,
+        "SPE  climate {}/{} | {} late {} fail",
+        climate.iter().map(|t| t.used).sum::<u64>(),
+        climate.iter().map(|t| t.checked).sum::<u64>(),
+        climate.iter().map(|t| t.late).sum::<u32>() + surface.late + depth.late,
+        climate.iter().map(|t| t.failed).sum::<u32>() + surface.failed + depth.failed
+    );
+    // The framebuffer draws the reserved header rows. The TTY also gets
+    // individual counts, including on displays with only 18 text rows.
     SURFACE_STATS.write(text);
     DEPTH_STATS.write(text);
+    TEMP_STATS.write(text);
+    HUMID_STATS.write(text);
+    LAND_STATS.write(text);
 }
 
 type NoiseWorker = Worker<noise::Input, { layout::NOISE_OUT }>;

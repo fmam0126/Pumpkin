@@ -175,6 +175,51 @@ pub struct ShiftedNoise {
 }
 
 impl ShiftedNoise {
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    fn sample_climate(
+        &self,
+        volume: &DensityVolume,
+        x_shifts: &mut [f32],
+        y_shifts: &[f32],
+        z_shifts: &[f32],
+    ) -> bool {
+        use crate::generation::noise::spe::{ClimateBatch, ClimateField, SAMPLE_CLIMATE, SIDE};
+        use pumpkin_data::chunk::DoublePerlinNoiseParameters as Params;
+
+        let Some(sample) = SAMPLE_CLIMATE.get() else {
+            return false;
+        };
+        if volume.size_y != 1
+            || volume.size_x * volume.size_z != SIDE
+            || self.data.y_scale != 0.0
+            || y_shifts.iter().any(|&y| y != 0.0)
+        {
+            return false;
+        }
+        let id = self.data.noise_id.id;
+        let field = if id == Params::TEMPERATURE.id {
+            ClimateField::Temperature
+        } else if id == Params::VEGETATION.id {
+            ClimateField::Humidity
+        } else if id == Params::CONTINENTALNESS.id {
+            ClimateField::Continentalness
+        } else {
+            return false;
+        };
+        let scale = self.data.xz_scale;
+        let job = ClimateBatch {
+            field,
+            sampler: &self.sampler,
+            x: std::array::from_fn(|i| {
+                f64::from(volume.block_x(i % volume.size_x)) * scale + f64::from(x_shifts[i])
+            }),
+            z: std::array::from_fn(|i| {
+                f64::from(volume.block_z(i / volume.size_x)) * scale + f64::from(z_shifts[i])
+            }),
+        };
+        sample(job, &mut x_shifts[..SIDE])
+    }
+
     #[inline]
     pub fn sample_with_shifts(
         &self,
@@ -248,6 +293,10 @@ impl StaticChunkNoiseFunctionComponentImpl for ShiftedNoise {
             &mut z_shifts,
             volume,
         );
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if self.sample_climate(volume, buffer, &y_shifts, &z_shifts) {
+            return;
+        }
         let mut index = 0;
         if self.data.y_scale == 0.0 && volume.size_y > 1 {
             for z in 0..volume.size_z {

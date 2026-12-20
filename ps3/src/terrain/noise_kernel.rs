@@ -109,7 +109,9 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .ai(r15, r15, -1)
         .brnz(r15, upload);
     a.mfc_wait_tag(r1, r15);
-    a.bind_label(evaluate).mov(r34, r89);
+    // A single X per row is a list of shifted (X,Z) pairs. Advance
+    // both axes together, unlike the Cartesian grid used for terrain.
+    a.bind_label(evaluate).mov(r34, r89).ceqi(r94, r91, 1);
     a.mpy(r73, r90, r91).mpy(r73, r73, r10);
     a.bind_label(octave)
         .mov(r35, r7)
@@ -120,7 +122,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.a(r27, r29, r14).ceq(r63, r34, r89);
     a.bind_label(z).lqd(r22, r16, (Z * 4) as i16);
     alpha(&mut a, r26, r22);
-    a.mov(r17, r19).mov(r32, r91);
+    a.selb(r17, r19, r16, r94).mov(r32, r91);
     a.bind_label(x).lqd(r20, r17, (X * 4) as i16);
     alpha(&mut a, r24, r20);
     a.rotmi(r28, r20, -8).mov(r18, r19).mov(r33, r10);

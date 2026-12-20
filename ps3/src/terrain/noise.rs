@@ -1,11 +1,11 @@
-use super::{NOISE, NOISE_WORKERS, SURFACE_STATS, layout::*};
+use super::{HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, SURFACE_STATS, TEMP_STATS, layout::*};
 use pumpkin_util::noise::{
     perlin::{Noise, PerlinNoise, spe::GRADIENTS},
     volume::DensityVolume,
 };
 use pumpkin_world::generation::noise::{
     perlin::DoublePerlinNoiseSampler,
-    spe::{LimitFields, SIDE, SurfaceNoise},
+    spe::{ClimateBatch, ClimateField, LimitFields, SIDE, SurfaceNoise},
 };
 
 // Byte offsets for SHUFB from [x, y, z, z-1] and its negation. Each Perlin
@@ -64,7 +64,7 @@ pub(super) struct Input {
     // Match the exact permutations, even if a new sampler reuses an old address.
     keys: [[u8; PERM]; OCTAVES],
     resident: bool,
-    flat_keys: [[u8; PERM]; SURFACE_LAYERS],
+    flat_keys: [[u8; PERM]; CACHE_PAGES],
 }
 
 impl Input {
@@ -74,7 +74,7 @@ impl Input {
         upload: [[0; PAGE]; FLAT_LAYERS],
         keys: [[0; PERM]; OCTAVES],
         resident: false,
-        flat_keys: [[0; PERM]; SURFACE_LAYERS],
+        flat_keys: [[0; PERM]; CACHE_PAGES],
     };
 }
 
@@ -122,25 +122,31 @@ fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
 struct Plane {
     x: [f64; SIDE],
     z: [f64; SIDE],
-    rows: usize,
+    field: Option<ClimateField>,
 }
 
 impl Plane {
     fn prepare(&self, noise: &DoublePerlinNoiseSampler, input: &mut Input) -> Option<u8> {
         let layers = noise.normal().layers();
-        if layers.is_empty() || layers.len() > SURFACE_LAYERS {
+        let (first, capacity) = match self.field {
+            None => (0, SHORT_STACK),
+            Some(ClimateField::Temperature) => (SHORT_STACK, SHORT_STACK),
+            Some(ClimateField::Humidity) => (2 * SHORT_STACK, SHORT_STACK),
+            Some(ClimateField::Continentalness) => (3 * SHORT_STACK, FLAT_LAYERS),
+        };
+        if layers.is_empty() || layers.len() > capacity {
             return None;
         }
         let refresh = layers
             .iter()
-            .zip(&input.flat_keys)
+            .zip(&input.flat_keys[first..])
             .any(|(layer, key)| layer.noise.permutations() != key);
         let (header, axes) = input.coordinates.as_flattened_mut().split_at_mut(4);
         header.copy_from_slice(&[
             layers.len() as u32,
-            FLAT_CACHE as u32,
-            self.rows as u32,
-            SIDE as u32,
+            (FLAT_CACHE + first * PAGE * 4) as u32,
+            ROWS as u32,
+            if self.field.is_some() { 1 } else { SIDE as u32 },
         ]);
         for (i, (layer, page)) in layers
             .iter()
@@ -150,19 +156,22 @@ impl Plane {
             let n = &layer.noise;
             let p = n.permutations();
             if refresh {
-                input.flat_keys[i] = *p;
+                input.flat_keys[first + i] = *p;
                 build_table(&mut input.upload[i], p);
             }
             page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
             let (y, rel, alpha) = PerlinNoise::axis(0.0, n.offset_y);
             axis(&mut page[Y..], y as u32, rel, alpha);
-            for (x, &coordinate) in self.x.iter().enumerate() {
+            for (x, &coordinate) in self.x[..if self.field.is_some() { ROWS } else { SIDE }]
+                .iter()
+                .enumerate()
+            {
                 let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_x);
                 let pair =
                     u32::from_be_bytes([0, 0, p[(k & 255) as usize], p[((k + 1) & 255) as usize]]);
                 axis(&mut page[X + x * 4..], pair, rel, alpha);
             }
-            for (z, &coordinate) in self.z[..self.rows].iter().enumerate() {
+            for (z, &coordinate) in self.z[..ROWS].iter().enumerate() {
                 let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_z);
                 axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
             }
@@ -171,30 +180,60 @@ impl Plane {
     }
 }
 
+const ROWS: usize = SIDE / 2;
+
 pub(super) fn surface(noise: &DoublePerlinNoiseSampler, x: i32, z: i32) -> Option<SurfaceNoise> {
-    const ROWS: usize = SIDE / 2;
-    const BAND: usize = SIDE * ROWS;
     let plane = Plane {
         x: std::array::from_fn(|i| f64::from(x + i as i32)),
         z: std::array::from_fn(|i| f64::from(z + i as i32)),
-        rows: ROWS,
+        field: None,
     };
-    let mut worker = NOISE.iter().find_map(|slot| {
+    let mut output = [0.0; SIDE * SIDE];
+    sample_plane(noise, plane, &mut output).then_some(output)
+}
+
+pub(super) fn climate(job: ClimateBatch<'_>, output: &mut [f32]) -> bool {
+    let plane = Plane {
+        x: job.x,
+        z: job.z,
+        field: Some(job.field),
+    };
+    sample_plane(job.sampler, plane, output)
+}
+
+fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f32]) -> bool {
+    let meter = match plane.field {
+        Some(ClimateField::Temperature) => &TEMP_STATS,
+        Some(ClimateField::Humidity) => &HUMID_STATS,
+        Some(ClimateField::Continentalness) => &LAND_STATS,
+        None => &SURFACE_STATS,
+    };
+    let Some(mut worker) = NOISE.iter().find_map(|slot| {
         let mut worker = slot.try_lock().ok()?;
         worker.available().then_some(worker)
-    })?;
-    let command = plane.prepare(noise, &mut worker.input)?;
-    if !worker.submit_as(command, &SURFACE_STATS) {
-        return None;
+    }) else {
+        return false;
+    };
+    let Some(command) = plane.prepare(noise, &mut worker.input) else {
+        return false;
+    };
+    if !worker.submit_as(command, meter) {
+        return false;
     }
-    let mut output = [0.0; SIDE * SIDE];
     let fill = |values: &mut [f32], start: usize| {
         for (i, value) in values.iter_mut().enumerate() {
-            *value = noise.sample(plane.x[i % SIDE], 0.0, plane.z[start + i / SIDE]);
+            let point = start + i;
+            let (xi, zi) = if plane.field.is_some() {
+                (point, point)
+            } else {
+                (point % SIDE, point / SIDE)
+            };
+            *value = noise.sample(plane.x[xi], 0.0, plane.z[zi]);
         }
     };
-    fill(&mut output[BAND..], ROWS);
-    let first = &mut output[..BAND];
+    let band = output.len() / 2;
+    let (first, second) = output.split_at_mut(band);
+    fill(second, band);
     if !worker.finish(|data, check| {
         if check {
             fill(first, 0);
@@ -210,11 +249,11 @@ pub(super) fn surface(noise: &DoublePerlinNoiseSampler, x: i32, z: i32) -> Optio
                 }
             }
         }
-        Some(BAND)
+        Some(band)
     }) {
         fill(first, 0);
     }
-    Some(output)
+    true
 }
 
 pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut dyn FnMut()) {
