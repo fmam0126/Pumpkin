@@ -105,60 +105,79 @@ The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
 executable size. The desktop profile is unchanged.
 
-### Optional SPE noise and base block experiment
+### Optional SPE terrain experiment
 
-**Pumpkin - Terrain Test** (01.06, `PMGN32604`) has its own world and
-configuration in `/dev_hdd0/data/PUMPKNGEN`. The LAN and Density Test
-installations keep their existing files. Use the same trusted LAN setup.
+**Pumpkin - Terrain 1.07** (`PMGN32605`) keeps its configuration and world in
+`/dev_hdd0/data/PUMPKN107`. It can coexist with 01.06 (`PMGN32604`), whose
+data remains in `PUMPKNGEN`. Use the trusted LAN setup above.
 
 ```sh
 python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain/Pumpkin-Terrain.pkg` on custom firmware.
+Open `ps3/dist/terrain-107/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-107/Pumpkin-Terrain-107.pkg` on custom firmware.
 
-1. Start with no mode file. Join and walk into new terrain. The first two
-   **SPE** rows track interpolation. The next two show **noise 2** and
-   **blocks 1** when all five workers started. In verification mode the
-   checked counts should rise, with zero used values and zero failures.
-2. Quit and let Pumpkin save. Put the single word `both` in
-   `/dev_hdd0/data/PUMPKNGEN/density-mode.txt` with multiMAN. Relaunch
-   and explore more new terrain. All three used counts should now rise
-   after the initial checks. Existing terrain can load without new jobs.
-3. If a worker fails, save the log or photograph the counters. Stop the
-   server and use `0` for PPU-only generation. Removing the mode file
-   restores verification for this title.
+1. Launch without a mode file. Join and walk into new terrain. The first
+   two **SPE** rows track interpolation. **noise 2** and **blocks 1** mean
+   the other three workers started. Verify that checked counts rise,
+   used counts stay zero and there are no failures.
+2. Quit and let Pumpkin save. Use multiMAN to create
+   `/dev_hdd0/data/PUMPKN107/density-mode.txt` containing just `all` in
+   plain text. Relaunch and explore more new terrain. Used counts should
+   rise after the first checks. A saved area may only exercise packing.
+3. If a worker fails, take a photo of the counters, quit and change the
+   file to `0`. Removing it restores verification.
 
-| File contents | Work sent to the SPEs |
+| File contents | SPE work |
 | --- | --- |
-| `verify` or no file | Check every on-time result and keep PPU output |
-| `both` | Two interpolation workers, two noise workers and one block worker |
-| `noise` or `blocks` | Two interpolation workers plus just the named work |
-| `1` or `2` | Interpolation only, with the chosen worker count |
-| `0` | None |
+| No file or `verify` | Check every timely result from all stages and keep the PPU output |
+| `all` | Use all five workers with every stage below enabled |
+| `both` | Interpolation, four-plane limit noise and initial block decisions |
+| `surface` | `both` plus surface noise, stone depths and fluid heights |
+| `climate` | `both` plus temperature, humidity and continentalness |
+| `light` | `both` plus initial skylight and opacity |
+| `pack` | `both` plus indexed block palette packing |
+| `noise` or `blocks` | Interpolation plus only the named part of `both` |
+| `1` or `2` | Interpolation with the chosen number of workers |
+| `0` | PPU only |
 
-Each noise worker evaluates three of five Z planes in one of the two
-sixteen-octave limit fields of blended noise. The PPU prepares coordinates
-and permutation tables, samples the other two planes and the main field,
-and computes the final blend. Other density functions keep their usual path.
+Two SPEs interpolate density slabs. Two more evaluate four of five Z
+planes of the low and high 16-octave limit fields. The PPU prepares the
+coordinates, samples the fifth planes and main field, and blends them.
+Each noise SPE retains its tables until the permutations change. A
+limit-field hit skips a 32 KiB transfer. The same workers can sample
+half a surface grid or half a batch of shifted climate coordinates while
+the PPU computes the rest. Biome selection stays on the PPU.
 
-The block worker selects the generator's default solid or guaranteed air
-for eligible cells in up to twelve of the sixteen Z planes. The PPU handles
-uncertain cells, fluids, ore decisions and all world writes in original
-order, including heightmaps and light sources. The block counters count
-only definitive decisions. The noise counters count individual limit-field
-samples. Both are cumulative. A late job immediately falls back to PPU
-work. A failed comparison, invalid result, wrong token or persistent stall
-disables that worker. Active modes check the first usable result from
-each worker. Only verification mode checks every timely reply.
+The fifth SPE selects guaranteed solid or air states in up to twelve
+of sixteen Z planes. It also scans alternate surface strips, descends
+the top eight blocks of eligible center skylight columns using a local
+opacity table, and packs a prefix of indexed 4–8 bit network sections.
+The PPU handles ores, aquifers, material rules, all world writes,
+shape-dependent or deeper skylight, propagation between chunks and
+the packing tail. Special surface columns that may change during
+generation use Pumpkin's normal scan.
 
-Compare modes with the same seed, starting save, client route and settings.
-Record the five-second windows during login and border crossings. Compare
-`DENS final` and `blocks` milliseconds per completed job, tick spikes,
-free memory and the time the client waits for new chunks. Do not use
-verification mode for performance measurements.
+The counts are cumulative. Paired counters show used/checked surface
+samples, depth columns, climate samples, skylight columns and packed
+sections. Noise counts limit-field samples and blocks counts definite
+choices. On wide displays the tables row shows cache hits/uploads for
+limit noise and for surface and climate combined. The TTY also reports
+each climate field and palette width separately.
+
+Busy workers leave work on the PPU. A late result is discarded and its
+buffers remain reserved until the matching reply. A mismatch, invalid
+result, wrong token or stall disables the worker. Active modes check
+the first usable result for each task on each worker, including each
+palette width and each new set of permutation tables. Only verification
+checks every timely reply.
+
+Use identical fresh saves, seeds, routes, clients and settings for timing.
+Compare the wait for new chunks, average and maximum tick times, free
+memory and stage milliseconds per job over several five-second windows.
+Use active modes for timing. Verification also runs the PPU reference.
 
 ### Optional SPE interpolation experiment
 

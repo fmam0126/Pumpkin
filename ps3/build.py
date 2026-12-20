@@ -68,7 +68,7 @@ def main():
     experiment.add_argument("--density", action="store_const", dest="variant", const="density",
                             help="Build the asynchronous SPE terrain experiment")
     experiment.add_argument("--terrain", action="store_const", dest="variant", const="terrain",
-                            help="Build the SPE noise and placement experiment")
+                            help="Build the five-worker SPE terrain experiment")
     args = parser.parse_args()
     prepare()
     # Keep --link-only and packaging from mixing variants.

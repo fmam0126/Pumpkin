@@ -18,7 +18,7 @@ def main():
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--spe", action="store_true", help="Package the SPE palette test")
     experiment.add_argument("--density", action="store_true", help="Package the SPE terrain test")
-    experiment.add_argument("--terrain", action="store_true", help="Package the noise and placement test")
+    experiment.add_argument("--terrain", action="store_true", help="Package the five-worker SPE terrain test")
     args = parser.parse_args()
     if args.terrain:
         dist, title_id, version = DIST / "terrain-107", "PMGN32605", "01.07"
