@@ -70,16 +70,19 @@ def main():
     experiment.add_argument("--terrain", action="store_const", dest="variant", const="terrain",
                             help="Build the five-worker SPE terrain experiment")
     args = parser.parse_args()
+    # A link-only rebuild must never pick up the previous title's save path.
+    variant = "terrain-108" if args.variant == "terrain" else args.variant or ""
+    target = TARGET / variant
+    dist = DIST / variant
+    archive = target / TRIPLE / "release/libpumpkin_ps3.a"
+    if args.link_only and not archive.is_file():
+        sys.exit("Build this variant without --link-only first.")
     prepare()
-    # Keep --link-only and packaging from mixing variants.
-    target = TARGET / (args.variant or "")
-    dist = DIST / ("terrain-108" if args.variant == "terrain" else args.variant or "")
     if not args.link_only:
         run("cargo", "+nightly", "build", "--locked", "--release", "--target-dir", target, "--target",
             HERE / f"{TRIPLE}.json", "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
             "-Zbuild-std-features=compiler-builtins-mem",
             *(["--features", args.variant] if args.variant else []))
-    archive = target / TRIPLE / "release/libpumpkin_ps3.a"
     elf = target / "pumpkin.elf"
     run("mold", "-m", "elf64ppc", "--image-base=0x10000", "-e", "_start", "--no-rosegment",
         "-z", "separate-loadable-segments", "-z", "norelro", "-Bstatic", "--gc-sections",

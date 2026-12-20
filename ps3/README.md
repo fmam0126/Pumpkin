@@ -107,79 +107,85 @@ executable size. The desktop profile is unchanged.
 
 ### Optional SPE terrain experiment
 
-**Pumpkin - Terrain 1.07** (`PMGN32605`) keeps its configuration and world in
-`/dev_hdd0/data/PUMPKN107`. It can coexist with 01.06 (`PMGN32604`), whose
-data remains in `PUMPKNGEN`. Use the trusted LAN setup above.
+**Pumpkin - Terrain 1.08** (`PMGN32606`) uses `/dev_hdd0/data/PUMPKN108`.
+It can coexist with 01.07 (`PMGN32605`, `PUMPKN107`). Use the trusted LAN
+setup above. The two titles have separate configuration files and worlds.
 
 ```sh
 python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain-107/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain-107/Pumpkin-Terrain-107.pkg` on custom firmware.
+Open `ps3/dist/terrain-108/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-108/Pumpkin-Terrain-108.pkg` on custom firmware.
 
-1. Launch without a mode file. Join and walk into new terrain. The first
-   two **SPE** rows track interpolation. **noise 2** and **blocks 1** mean
-   the other three workers started. Verify that checked counts rise,
-   used counts stay zero and there are no failures.
-2. Quit and let Pumpkin save. Use multiMAN to create
-   `/dev_hdd0/data/PUMPKN107/density-mode.txt` containing just `all` in
-   plain text. Relaunch and explore more new terrain. Used counts should
-   rise after the first checks. A saved area may only exercise packing.
-3. If a worker fails, take a photo of the counters, quit and change the
-   file to `0`. Removing it restores verification.
+1. Launch without a mode file. Join and walk into new terrain. Look for
+   **2 workers** for interpolation, **noise 2** and **blocks 1**. Checked
+   counts should rise, used counts should stay zero and failures should
+   stay zero. A saved area may have no new terrain work.
+2. After a clean verification, quit and let Pumpkin save. Use multiMAN to
+   put the plain text `surface` in `/dev_hdd0/data/PUMPKN108/density-mode.txt`.
+   Relaunch and explore new chunks. The **noise**, **caves**, **blocks**
+   and **surf** rows should show results in use.
+3. If a worker fails, photograph the counters, quit and change the file to
+   `0`. Removing it restores verification.
 
-| File contents | SPE work |
+| File contents | Purpose |
 | --- | --- |
-| No file or `verify` | Check every timely result from all stages and keep the PPU output |
-| `all` | Use all five workers with every stage below enabled |
-| `both` | Interpolation, four-plane limit noise and initial block decisions |
-| `surface` | `both` plus surface noise, stone depths and fluid heights |
-| `climate` | `both` plus temperature, humidity and continentalness |
-| `light` | `both` plus initial skylight and opacity |
-| `pack` | `both` plus indexed block palette packing |
-| `noise` or `blocks` | Interpolation plus only the named part of `both` |
-| `1` or `2` | Interpolation with the chosen number of workers |
-| `0` | PPU only |
+| No file or `verify` | Check every timely reply against the PPU and keep the PPU output |
+| `surface` or `all` | Use the five workers for interpolation, limit and cave noise, block decisions and surface work |
+| `five` | Run the same workload with cave noise on the PPU for comparison |
+| `profile` | Run `surface` with sampled PPU aquifer and block write timings |
+| `0` | Run entirely on the PPU |
 
-Two SPEs interpolate density slabs. Two more evaluate four of five Z
-planes of the low and high 16-octave limit fields. The PPU prepares the
-coordinates, samples the fifth planes and main field, and blends them.
-Each noise SPE retains its tables until the permutations change. A
-limit-field hit skips a 32 KiB transfer. The same workers can sample
-half a surface grid or half a batch of shifted climate coordinates while
-the PPU computes the rest. Biome selection stays on the PPU.
+In these modes biome climate, lighting and chunk packing stay on the PPU.
+For isolated tests, `1` and `2` enable interpolation alone. `noise` and
+`blocks` add one group to two interpolation workers, and `both` adds the
+two groups. The older `climate`, `light` and `pack` experiments each require
+their own explicit file value and add only that experiment to `both`.
 
-The fifth SPE selects guaranteed solid or air states in up to twelve
-of sixteen Z planes. It scans alternate surface strips for stone depths
-and fluid heights, skipping the empty rows above each strip. The same
-64 KiB table of block properties supplies opacity for the top eight
-blocks of eligible center skylight columns. This worker also packs the
-first 192 network longs in block sections with 4 to 8 bits per index.
-The PPU handles ores, aquifers, material rules, all world writes,
-shape-dependent or deeper skylight, propagation between chunks and
-the packing tail. Special surface columns that may change during
-generation use Pumpkin's normal scan.
+Two SPEs interpolate density slabs. Two more sample all five Z planes of
+the low and high 16-octave limit fields while the PPU samples the main
+field. The same workers take independent bands from 19 cave noise fields
+and sample half of each surface grid. Each keeps its own permutation
+tables. Scaled samples of the same field reuse the tables and get fresh
+coordinates. A limit table hit skips a 32 KiB transfer. Cave and surface
+jobs fetch coordinates in 512-byte increments. A two-layer cave grid
+with 49 samples per column takes 3 KiB per worker.
 
-The counts are cumulative. Paired counters show used/checked surface
-samples, depth columns, climate samples, skylight columns and packed
-sections. Noise counts limit-field samples and blocks counts definite
-choices. On wide displays the tables row shows cache hits/uploads for
-limit noise and for surface and climate combined. The TTY also reports
-each climate field and palette width separately.
+The fifth SPE selects guaranteed solid or air states and scans alternate
+surface strips for stone depths and fluid heights. The PPU still runs
+the density graph, blends the fields and handles ore, aquifers, surface
+rules and every world write. Unsupported grids and busy workers use the
+ordinary PPU path.
 
-Busy workers leave work on the PPU. A late result is discarded and its
-buffers remain reserved until the matching reply. A mismatch, invalid
-result, wrong token or stall disables the worker. Active modes check
-the first usable result for each task on each worker, including each
-palette width and each new set of permutation tables. Only verification
-checks every timely reply.
+If a noise reply is pending, the PPU computes a plane from the end of the
+band before checking again. Only the untouched prefix can use the reply.
+A fully late result is discarded. Its buffers stay reserved until the
+matching reply. A mismatch, invalid value, wrong token or stall disables
+the affected worker. Active modes compare the first usable result for
+each task and each new set of permutations on each worker.
 
-Use identical fresh saves, seeds, routes, clients and settings for timing.
+The SPE rows are cumulative. **noise** and **caves** count samples,
+**blocks** counts definite choices, and **surf** and **depth** show
+used/checked samples and columns. **samples used/sent** measures how much
+of the limit and cave work sent to the SPEs actually supplied terrain
+values. It excludes work kept on the PPU from the start and reads 0%
+during verification. Partial fallback reduces this percentage even when
+**late** stays at zero. The wide display also shows cache hits/uploads.
+The TTY includes separate counters for the older experiments.
+
+In `profile`, the PPU row shows average nanoseconds per sampled call for
+the solid fast path, nonpositive-density aquifer calls and non-air writes.
+Each category times every 127th call within each chunk. The TTY includes
+call and sample counts. A zero can mean the window had no samples.
+These times include clock overhead. The **DENS blocks** row measures
+the whole placement stage, including the sampled work.
+
+Use the same seed, fresh saves, route, client and settings for timing.
 Compare the wait for new chunks, average and maximum tick times, free
-memory and stage milliseconds per job over several five-second windows.
-Use active modes for timing. Verification also runs the PPU reference.
+memory and stage milliseconds per job across several five-second windows.
+Keep verification and profiling runs separate from speed tests.
 
 ### Optional SPE interpolation experiment
 
