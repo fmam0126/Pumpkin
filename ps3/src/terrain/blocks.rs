@@ -1,6 +1,7 @@
-use super::{BLOCK_STATS, DEPTH_STATS, SKY_STATS, Worker, layout::*};
+use super::{BLOCK_STATS, DEPTH_STATS, PACK_STATS, SKY_STATS, Worker, layout::*};
 use crate::layout::WIDTH;
 use pumpkin_world::{
+    chunk::palette::{BlockPalette, spe::reference},
     generation::noise::spe::{BlockJob, DEPTH_BITS, Place, VisitStrip},
     generation::proto_chunk::{ProtoChunk, surface_boundary},
     lighting::spe::{self, SkyColumns},
@@ -22,6 +23,56 @@ pub(super) static WORKER: Mutex<Worker<Input, CELLS>> = Mutex::new(Worker::new(
         opacity_resident: false,
     },
 ));
+
+pub(super) fn pack(indices: &[u8], bits: u8) -> Option<Box<[i64]>> {
+    if indices.len() != BlockPalette::VOLUME || !(4..=8).contains(&bits) {
+        return None;
+    }
+    let mut worker = WORKER.try_lock().ok()?;
+    if !worker.available() {
+        return None;
+    }
+    let per_word = 64 / usize::from(bits);
+    let prefix = per_word * PACK_WORDS;
+    let (begin, end) = indices.split_at(prefix);
+    let input = &mut worker.input;
+    input.header[..4].fill(per_word as u32);
+    input.header[4..8].fill(u32::from(bits));
+    // Byte selection for unaligned loads and high/low word interleaving.
+    input.header[8..20].copy_from_slice(&[
+        0x00010203, 0x04050607, 0x08090a0b, 0x0c0d0e0f, 0x00010203, 0x10111213, 0x04050607,
+        0x14151617, 0x08090a0b, 0x18191a1b, 0x0c0d0e0f, 0x1c1d1e1f,
+    ]);
+    for (dst, bytes) in input.words.iter_mut().zip(begin.as_chunks::<4>().0) {
+        *dst = u32::from_be_bytes(*bytes);
+    }
+    let meter = &PACK_STATS[usize::from(bits - 4)];
+    if !worker.submit_as(PACK, meter) {
+        return None;
+    }
+    let mut words = vec![0; indices.len().div_ceil(per_word)].into_boxed_slice();
+    let (first, last) = words.split_at_mut(PACK_WORDS);
+    reference(end, bits, last);
+    if !worker.finish(|out, check| {
+        if check {
+            reference(begin, bits, first);
+        }
+        for (dst, &[high, low]) in first.iter_mut().zip(out.as_chunks::<2>().0) {
+            let word = (i64::from(high) << 32) | i64::from(low);
+            if check {
+                if word != *dst {
+                    return None;
+                }
+            } else {
+                *dst = word;
+            }
+        }
+        Some(1)
+    }) {
+        reference(begin, bits, first);
+    }
+    Some(words)
+}
 
 pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
     // The caller has already placed plane zero to populate the aquifer

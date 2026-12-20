@@ -385,21 +385,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM> 
                             })
                         })
                         .collect(),
-                    PaletteStorage::Indexed(indices) => indices
-                        .as_flattened()
-                        .as_flattened()
-                        .chunks(blocks_per_i64 as usize)
-                        .map(|chunk| {
-                            chunk.iter().enumerate().fold(0, |acc, (index, key_index)| {
-                                let key_index = *key_index as usize;
-                                debug_assert!((1 << bits_per_entry) > key_index);
-
-                                let packed_offset_index =
-                                    (key_index as u64) << (bits_per_entry as u64 * index as u64);
-                                acc | packed_offset_index as i64
-                            })
-                        })
-                        .collect(),
+                    PaletteStorage::Indexed(indices) => {
+                        packed_indices(indices.as_flattened().as_flattened(), bits_per_entry)
+                            .collect()
+                    }
                 };
 
                 (data.palette.clone().into_boxed_slice(), packed_indices)
@@ -879,6 +868,14 @@ impl BlockPalette {
                         ),
                         packed_data,
                     };
+                    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                    if let PaletteStorage::Indexed(indices) = &data.storage
+                        && let Some(pack) = spe::PACK_INDEXED.get()
+                        && let Some(packed) =
+                            pack(indices.as_flattened().as_flattened(), bits_per_entry)
+                    {
+                        return indirect(&data.palette, packed);
+                    }
                     #[cfg(all(target_vendor = "ps3", feature = "ps3-spe"))]
                     if bits_per_entry == 4
                         && let PaletteStorage::Indexed(indices) = &data.storage
@@ -1341,12 +1338,41 @@ pub struct BeNetworkSerialization<V> {
 // TODO: Do our own testing; do we really need to handle network and disk serialization differently?
 pub type BlockPalette = PalettedContainer<BlockStateId, 16>;
 
-#[cfg(all(target_vendor = "ps3", feature = "ps3-spe"))]
+fn packed_indices(indices: &[u8], bits: u8) -> impl Iterator<Item = i64> {
+    let per_word = 64 / usize::from(bits);
+    indices.chunks(per_word).map(move |chunk| {
+        chunk.iter().enumerate().fold(0, |acc, (index, &entry)| {
+            debug_assert!(usize::from(entry) < (1 << bits));
+            acc | (i64::from(entry) << (usize::from(bits) * index))
+        })
+    })
+}
+
+#[cfg(all(
+    target_vendor = "ps3",
+    any(feature = "ps3-spe", feature = "ps3-terrain")
+))]
 pub mod spe {
+    #[cfg(feature = "ps3-terrain")]
+    type PackIndexed = fn(&[u8], u8) -> Option<Box<[i64]>>;
+
+    #[cfg(feature = "ps3-terrain")]
+    pub static PACK_INDEXED: std::sync::OnceLock<PackIndexed> = std::sync::OnceLock::new();
+
+    #[cfg(feature = "ps3-terrain")]
+    pub fn reference(indices: &[u8], bits: u8, words: &mut [i64]) {
+        for (word, packed) in words.iter_mut().zip(super::packed_indices(indices, bits)) {
+            *word = packed;
+        }
+    }
+
+    #[cfg(feature = "ps3-spe")]
     pub type PackedSection = [i64; super::BlockPalette::VOLUME / 16];
+    #[cfg(feature = "ps3-spe")]
     type Packer = fn(&[u8]) -> Option<Box<PackedSection>>;
 
     /// The experimental PS3 binary returns None to use the usual PPU packer.
+    #[cfg(feature = "ps3-spe")]
     pub static PACK_4BIT: std::sync::OnceLock<Packer> = std::sync::OnceLock::new();
 }
 const BLOCK_DISK_MIN_BITS: u8 = 4;

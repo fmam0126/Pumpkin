@@ -6,6 +6,7 @@ mod noise;
 
 use crate::mailbox::{Mailbox, STALLED};
 use ps3::spu::DmaBuf;
+use pumpkin_world::chunk::palette::spe::PACK_INDEXED;
 use pumpkin_world::generation::noise::spe::{
     PLACE_BLOCKS, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
@@ -24,6 +25,7 @@ pub struct Kernels {
     pub surface: bool,
     pub climate: bool,
     pub light: bool,
+    pub pack: bool,
 }
 
 impl Kernels {
@@ -57,6 +59,9 @@ impl Kernels {
                 }
                 if self.light {
                     let _ = SCAN_SKY.set(blocks::sky);
+                }
+                if self.pack {
+                    let _ = PACK_INDEXED.set(blocks::pack);
                 }
             }
         }
@@ -125,6 +130,13 @@ static TEMP_STATS: Meter = Meter::new("temp", 4);
 static HUMID_STATS: Meter = Meter::new("humidity", 5);
 static LAND_STATS: Meter = Meter::new("land", 6);
 static SKY_STATS: Meter = Meter::new("sky", 7);
+static PACK_STATS: [Meter; 5] = [
+    Meter::new("pack4", 8),
+    Meter::new("pack5", 9),
+    Meter::new("pack6", 10),
+    Meter::new("pack7", 11),
+    Meter::new("pack8", 12),
+];
 
 pub fn write_status(text: &mut String) {
     NOISE_STATS.write(text);
@@ -145,7 +157,18 @@ pub fn write_status(text: &mut String) {
         climate.iter().map(|t| t.late).sum::<u32>() + surface.late + depth.late,
         climate.iter().map(|t| t.failed).sum::<u32>() + surface.failed + depth.failed
     );
-    SKY_STATS.write(text);
+    let sky = *SKY_STATS.totals.lock();
+    let pack = PACK_STATS.each_ref().map(|m| *m.totals.lock());
+    let _ = writeln!(
+        text,
+        "SPE  sky {}/{} pack {}/{} | {} late {} fail",
+        sky.used,
+        sky.checked,
+        pack.iter().map(|t| t.used).sum::<u64>(),
+        pack.iter().map(|t| t.checked).sum::<u64>(),
+        pack.iter().map(|t| t.late).sum::<u32>() + sky.late,
+        pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
+    );
     // The framebuffer draws the reserved header rows. The TTY also gets
     // individual counts, including on displays with only 18 text rows.
     SURFACE_STATS.write(text);
@@ -153,6 +176,10 @@ pub fn write_status(text: &mut String) {
     TEMP_STATS.write(text);
     HUMID_STATS.write(text);
     LAND_STATS.write(text);
+    SKY_STATS.write(text);
+    for meter in &PACK_STATS {
+        meter.write(text);
+    }
 }
 
 type NoiseWorker = Worker<noise::Input, { layout::NOISE_OUT }>;

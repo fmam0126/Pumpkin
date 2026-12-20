@@ -50,6 +50,10 @@ const _: () = assert!(MAX_HEIGHT < 1 << FIELD_BITS && MAX_HEIGHT / ROW_UNIT < SC
 
 pub const SKY: u8 = SCAN - 2;
 pub const SKY_UPLOAD: u8 = SKY + 1;
+pub const PACK: u8 = SKY - 1;
+// A prefix of complete Java longs, leaving the tail and its padding to the PPU.
+pub const PACK_WORDS: usize = 192;
+const _: () = assert!(MAX_HEIGHT / ROW_UNIT < PACK as usize && PACK_WORDS.is_multiple_of(16));
 pub const SKY_COLUMNS: usize = WIDTH * WIDTH;
 pub const SKY_LEVELS: usize = 8;
 pub const SKY_INPUT: usize = SKY_LEVELS * SKY_COLUMNS;

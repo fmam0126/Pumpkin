@@ -305,7 +305,7 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
         "1" => 1,
         "2" | "verify" => LANES,
         #[cfg(feature = "terrain")]
-        "noise" | "blocks" | "both" | "surface" | "climate" | "light" | "all" => LANES,
+        "noise" | "blocks" | "both" | "surface" | "climate" | "light" | "pack" | "all" => LANES,
         _ => return Err("invalid density-mode.txt".into()),
     };
     Ok(Mode {
@@ -318,6 +318,7 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
             surface: matches!(name, "surface" | "all" | "verify"),
             climate: matches!(name, "climate" | "all" | "verify"),
             light: matches!(name, "light" | "all" | "verify"),
+            pack: matches!(name, "pack" | "all" | "verify"),
         },
     })
 }

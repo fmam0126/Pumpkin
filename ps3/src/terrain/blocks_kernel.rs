@@ -3,8 +3,8 @@
 use crate::{
     layout::WIDTH,
     terrain_layout::{
-        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, OPACITY_BYTES, ROW_UNIT,
-        SCAN, SKY, SKY_COLUMNS, SKY_INPUT, SKY_LEVELS, SKY_UPLOAD, SOLID,
+        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, OPACITY_BYTES, PACK,
+        PACK_WORDS, ROW_UNIT, SCAN, SKY, SKY_COLUMNS, SKY_INPUT, SKY_LEVELS, SKY_UPLOAD, SOLID,
     },
 };
 use ps3_spu_asm::{AsmError, SpuAsm, channels, mfc, regs::*};
@@ -29,6 +29,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let indices = a.create_label();
     let scan = a.create_label();
     let sky = a.create_label();
+    let pack = a.create_label();
     let reply = a.create_label();
 
     a.il(r0, 0)
@@ -51,6 +52,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .andi(r15, r9, SCAN as i16)
         .brnz(r15, scan);
     a.cgti(r15, r10, SKY as i16 - 1).brnz(r15, sky);
+    a.ceqi(r15, r10, PACK as i16).brnz(r15, pack);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
     a.mpyi(r11, r10, (ROW_UNIT * COLUMNS * 4 / TRANSFERS) as i16);
     a.mpyi(r10, r10, (ROW_UNIT / 4) as i16);
@@ -96,12 +98,56 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.bind_label(sky);
     skylight(&mut a);
     a.br(reply);
+    a.bind_label(pack);
+    pack_indices(&mut a);
+    a.br(reply);
     a.bind_label(stop).stop(0x2000).align_16();
     a.bind_label(indices);
     for y in 0..4 {
         a.emit_raw(y);
     }
     a.try_finish()
+}
+
+// Each lane accumulates one Java long in two registers. The source starts
+// need not be quadword aligned, e.g. a five-bit long consumes 12 indices.
+fn pack_indices(a: &mut SpuAsm) {
+    let group = a.create_label();
+    let digit = a.create_label();
+    a.il(r11, (HEADER * 4 + PACK_WORDS * 16) as i16)
+        .mfc_dma(r6, r0, r4, r11, r0, r2);
+    a.li32(r50, 0x8080_8000)
+        .li32(r51, 0x8080_8010)
+        .fsmbi(r52, 0x0f0f)
+        .selb(r50, r50, r51, r52);
+    a.li32(r53, 0x0303_0303).fsmbi(r54, 0x00ff);
+    a.mov(r12, r7).mov(r13, r7).il(r14, (PACK_WORDS / 4) as i16);
+    a.mfc_wait_tag(r1, r15);
+    a.lqd(r24, r6, 0).lqd(r25, r6, 16).ai(r26, r25, -32);
+    a.lqd(r60, r6, 32).lqd(r61, r6, 48).lqd(r62, r6, 64);
+    a.ai(r55, r24, -1).a(r55, r55, r50);
+    a.bind_label(group);
+    for reg in [r30, r31, r32, r33] {
+        a.lqd(r34, r12, 0).lqd(r35, r12, 16);
+        a.andi(r36, r12, 15)
+            .shufb(r36, r36, r36, r53)
+            .a(r36, r36, r60);
+        a.shufb(reg, r34, r35, r36).a(r12, r12, r24);
+    }
+    a.mov(r37, r55).mov(r38, r24).il(r39, 0).il(r40, 0);
+    a.bind_label(digit);
+    a.shufb(r41, r30, r31, r37)
+        .shufb(r42, r32, r33, r37)
+        .selb(r41, r41, r42, r54);
+    a.rotm(r43, r40, r26).shl(r39, r39, r25).or(r39, r39, r43);
+    a.shl(r40, r40, r25).or(r40, r40, r41);
+    a.ai(r37, r37, -1).ai(r38, r38, -1).brnz(r38, digit);
+    a.shufb(r41, r39, r40, r61).shufb(r42, r39, r40, r62);
+    a.stqd(r41, r13, 0).stqd(r42, r13, 16);
+    a.ai(r13, r13, 32).ai(r14, r14, -1).brnz(r14, group);
+    a.il(r11, (PACK_WORDS * 8) as i16)
+        .sync()
+        .mfc_dma(r7, r0, r5, r11, r0, r3);
 }
 
 // Read four state IDs for each depth. Gather opacity bytes from the local
