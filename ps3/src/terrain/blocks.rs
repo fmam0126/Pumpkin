@@ -12,7 +12,36 @@ use std::sync::Mutex;
 pub(super) struct Input {
     header: [u32; HEADER],
     words: [u32; CELLS],
-    opacity_resident: bool,
+    table_resident: bool,
+}
+
+impl Input {
+    fn prepare_table(&mut self) {
+        if self.table_resident {
+            return;
+        }
+        let lut = &mut self.words[STATE_OFFSET..STATE_OFFSET + STATE_BYTES / 4];
+        for (i, word) in lut.iter_mut().enumerate() {
+            *word = u32::from_be_bytes(std::array::from_fn(|j| {
+                let Some((id, opacity)) = spe::state_with_opacity((4 * i + j) as u16) else {
+                    return u8::MAX;
+                };
+                let state = id.to_state();
+                let mut flags = if state.is_air() {
+                    0
+                } else if state.is_liquid() {
+                    LIQUID
+                } else {
+                    SOLID
+                };
+                if surface_boundary(id) {
+                    flags |= BOUNDARY;
+                }
+                ((flags as u8) << STATE_SHIFT) | (opacity & OPACITY_MASK)
+            }));
+        }
+        self.table_resident = true;
+    }
 }
 
 pub(super) static WORKER: Mutex<Worker<Input, CELLS>> = Mutex::new(Worker::new(
@@ -20,7 +49,7 @@ pub(super) static WORKER: Mutex<Worker<Input, CELLS>> = Mutex::new(Worker::new(
     Input {
         header: [0; HEADER],
         words: [0; CELLS],
-        opacity_resident: false,
+        table_resident: false,
     },
 ));
 
@@ -126,8 +155,7 @@ pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
     }
 }
 
-/// Pack the top eight states per column. The initial job also uploads a
-/// read-only table indexed by the full 16-bit block state ID.
+/// Pack the top eight states per column.
 pub(super) fn sky(chunk: &ProtoChunk, heights: &mut dyn FnMut()) -> Option<SkyColumns> {
     const _: () = assert!(SKY_LEVELS == spe::LEVELS);
     let mut eligible = [false; SKY_COLUMNS];
@@ -136,17 +164,7 @@ pub(super) fn sky(chunk: &ProtoChunk, heights: &mut dyn FnMut()) -> Option<SkyCo
             return None;
         }
         let input = &mut worker.input;
-        let command = if input.opacity_resident {
-            SKY
-        } else {
-            let lut = &mut input.words[SKY_INPUT..SKY_INPUT + OPACITY_BYTES / 4];
-            for (i, word) in lut.iter_mut().enumerate() {
-                *word =
-                    u32::from_be_bytes(std::array::from_fn(|j| spe::opacity((4 * i + j) as u16)));
-            }
-            input.opacity_resident = true;
-            SKY_UPLOAD
-        };
+        input.prepare_table();
         for (i, valid) in eligible.iter_mut().enumerate() {
             let x = (i % WIDTH) as i32;
             let z = (i / WIDTH) as i32;
@@ -163,7 +181,7 @@ pub(super) fn sky(chunk: &ProtoChunk, heights: &mut dyn FnMut()) -> Option<SkyCo
                 input.words[depth * SKY_COLUMNS + i] = u32::from(raw);
             }
         }
-        worker.submit_as(command, &SKY_STATS).then_some(worker)
+        worker.submit_as(SKY, &SKY_STATS).then_some(worker)
     });
     heights();
     let mut worker = pending?;
@@ -193,7 +211,6 @@ pub(super) fn sky(chunk: &ProtoChunk, heights: &mut dyn FnMut()) -> Option<SkyCo
 pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
     const _: () = assert!(FIELD_BITS as u32 == DEPTH_BITS && WIDTH.is_multiple_of(2));
     let height = usize::from(chunk.height());
-    let len = WIDTH * height;
     for x in (0..WIDTH as i32).step_by(2) {
         let job = WORKER.try_lock().ok().and_then(|mut worker| {
             ((ROW_UNIT..=MAX_HEIGHT).contains(&height)
@@ -206,6 +223,17 @@ pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
             visit(chunk, x + 1, None);
             continue;
         };
+        // Include the PPU's first visit at the exclusive top. The skipped
+        // rows above this strip contain only air.
+        let bottom = i32::from(chunk.bottom_y());
+        let height = (0..WIDTH as i32)
+            .map(|z| chunk.top_block_height_exclusive(x + 1, z) + 1 - bottom)
+            .max()
+            .unwrap_or_default()
+            .clamp(1, height as i32) as usize;
+        let height = height.next_multiple_of(ROW_UNIT);
+        let len = WIDTH * height;
+        worker.input.prepare_table();
         for (y, row) in worker.input.words[..len]
             .as_chunks_mut::<WIDTH>()
             .0
@@ -214,17 +242,7 @@ pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
         {
             for (z, word) in row.iter_mut().enumerate() {
                 let id = chunk.get_block_state_raw(x + 1, y as i32, z as i32);
-                let state = id.to_state();
-                *word = if state.is_air() {
-                    0
-                } else if state.is_liquid() {
-                    LIQUID
-                } else {
-                    SOLID
-                };
-                if surface_boundary(id) {
-                    *word |= BOUNDARY;
-                }
+                *word = u32::from(id.as_u16());
             }
         }
         let sent = worker.submit_as(SCAN | (height / ROW_UNIT) as u8, &DEPTH_STATS);

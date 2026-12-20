@@ -49,7 +49,6 @@ pub const BOUNDARY: u32 = 4;
 const _: () = assert!(MAX_HEIGHT < 1 << FIELD_BITS && MAX_HEIGHT / ROW_UNIT < SCAN as usize);
 
 pub const SKY: u8 = SCAN - 2;
-pub const SKY_UPLOAD: u8 = SKY + 1;
 pub const PACK: u8 = SKY - 1;
 // A prefix of complete Java longs, leaving the tail and its padding to the PPU.
 pub const PACK_WORDS: usize = 192;
@@ -57,6 +56,10 @@ const _: () = assert!(MAX_HEIGHT / ROW_UNIT < PACK as usize && PACK_WORDS.is_mul
 pub const SKY_COLUMNS: usize = WIDTH * WIDTH;
 pub const SKY_LEVELS: usize = 8;
 pub const SKY_INPUT: usize = SKY_LEVELS * SKY_COLUMNS;
-pub const OPACITY_BYTES: usize = u16::MAX as usize + 1;
-const _: () =
-    assert!(SKY_INPUT + OPACITY_BYTES / 4 <= CELLS && MAX_HEIGHT / ROW_UNIT < SKY as usize);
+// One byte per state. Three surface flags above five bits of opacity
+// (0..15, or 31 when face shapes must be examined on the PPU).
+pub const STATE_SHIFT: i8 = 5;
+pub const OPACITY_MASK: u8 = (1 << STATE_SHIFT) - 1;
+pub const STATE_BYTES: usize = u16::MAX as usize + 1;
+pub const STATE_OFFSET: usize = WIDTH * MAX_HEIGHT;
+const _: () = assert!(SKY_INPUT <= STATE_OFFSET && STATE_OFFSET + STATE_BYTES / 4 <= CELLS);

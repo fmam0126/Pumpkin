@@ -18,15 +18,14 @@ pub static SCAN_SKY: OnceLock<ScanSky> = OnceLock::new();
 
 /// The resident SPE table uses a sentinel for shape-dependent opacity.
 #[must_use]
-pub fn opacity(raw: u16) -> u8 {
-    let Some(id) = BlockStateId::new(raw) else {
-        return u8::MAX;
-    };
-    if occlusion::uses_shape_for_light_occlusion(id.to_state()) {
+pub fn state_with_opacity(raw: u16) -> Option<(BlockStateId, u8)> {
+    let id = BlockStateId::new(raw)?;
+    let opacity = if occlusion::uses_shape_for_light_occlusion(id.to_state()) {
         u8::MAX
     } else {
         opacity_of(id)
-    }
+    };
+    Some((id, opacity))
 }
 
 pub(super) fn apply_column(

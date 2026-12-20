@@ -152,9 +152,11 @@ half a surface grid or half a batch of shifted climate coordinates while
 the PPU computes the rest. Biome selection stays on the PPU.
 
 The fifth SPE selects guaranteed solid or air states in up to twelve
-of sixteen Z planes. It also scans alternate surface strips, descends
-the top eight blocks of eligible center skylight columns using a local
-opacity table, and packs a prefix of indexed 4–8 bit network sections.
+of sixteen Z planes. It scans alternate surface strips for stone depths
+and fluid heights, skipping the empty rows above each strip. The same
+64 KiB table of block properties supplies opacity for the top eight
+blocks of eligible center skylight columns. This worker also packs the
+first 192 network longs in block sections with 4 to 8 bits per index.
 The PPU handles ores, aquifers, material rules, all world writes,
 shape-dependent or deeper skylight, propagation between chunks and
 the packing tail. Special surface columns that may change during

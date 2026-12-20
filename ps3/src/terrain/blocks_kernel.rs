@@ -3,19 +3,20 @@
 use crate::{
     layout::WIDTH,
     terrain_layout::{
-        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, OPACITY_BYTES, PACK,
-        PACK_WORDS, ROW_UNIT, SCAN, SKY, SKY_COLUMNS, SKY_INPUT, SKY_LEVELS, SKY_UPLOAD, SOLID,
+        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, OPACITY_MASK, PACK,
+        PACK_WORDS, ROW_UNIT, SCAN, SKY, SKY_COLUMNS, SKY_INPUT, SKY_LEVELS, SOLID, STATE_BYTES,
+        STATE_OFFSET, STATE_SHIFT,
     },
 };
 use ps3_spu_asm::{AsmError, SpuAsm, channels, mfc, regs::*};
 
-const OPACITY: usize = 256 * 1024 - OPACITY_BYTES;
+const STATES: usize = 256 * 1024 - STATE_BYTES;
 
 pub fn assemble() -> Result<Vec<u8>, AsmError> {
     const INPUT: usize = 0x2000;
     const DATA: usize = INPUT + HEADER * 4;
     const TRANSFERS: usize = 8;
-    const _: () = assert!(DATA + CELLS * 4 <= OPACITY);
+    const _: () = assert!(DATA + CELLS * 4 <= STATES);
     const _: () = assert!(CELLS * 4 / TRANSFERS <= 16384);
     const _: () = assert!(MAX_HEIGHT / ROW_UNIT <= 255 && COLUMNS.is_multiple_of(TRANSFERS));
 
@@ -40,7 +41,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.ila(r6, INPUT as u32)
         .ila(r7, DATA as u32)
         .il(r8, (HEADER * 4) as i16);
-    a.lqa(r20, indices)
+    a.il(r100, 0)
+        .lqa(r20, indices)
         .il(r21, -1)
         .ilhu(r22, 0x8000)
         .li32(r23, 0x7f7f_ffff);
@@ -150,28 +152,45 @@ fn pack_indices(a: &mut SpuAsm) {
         .mfc_dma(r7, r0, r5, r11, r0, r3);
 }
 
-// Read four state IDs for each depth. Gather opacity bytes from the local
-// table and descend four independent columns in parallel.
-fn skylight(a: &mut SpuAsm) {
-    const _: () = assert!(SKY_LEVELS == 8 && OPACITY_BYTES == 4 * 16384);
+// The first surface or light job also uploads the immutable state table.
+// Both callers wait for its tag along with the column data before lookup.
+fn state_table(a: &mut SpuAsm) {
+    const _: () = assert!(STATE_BYTES == 4 * 16384);
     let resident = a.create_label();
-    let group = a.create_label();
-    let level = a.create_label();
-    a.ila(r24, OPACITY as u32)
-        .a(r12, r4, r8)
-        .il(r11, (SKY_INPUT * 4) as i16);
-    a.mfc_dma(r7, r0, r12, r11, r0, r2);
-    a.ceqi(r15, r10, SKY_UPLOAD as i16).brz(r15, resident);
-    a.a(r12, r12, r11).mov(r13, r24).il(r14, 16384);
+    a.ila(r24, STATES as u32).brnz(r100, resident);
+    a.ila(r12, ((HEADER + STATE_OFFSET) * 4) as u32)
+        .a(r12, r12, r4);
+    a.mov(r13, r24).il(r14, 16384);
     for _ in 0..4 {
         a.mfc_dma(r13, r0, r12, r14, r0, r2)
             .a(r13, r13, r14)
             .a(r12, r12, r14);
     }
-    a.bind_label(resident);
+    a.il(r100, 1).bind_label(resident);
     // Build [0,0,0,id0, 0,0,0,id1, ...] from the preferred bytes.
     a.li32(r50, 0x8080_8000).li32(r51, 0x8080_8010);
     a.fsmbi(r52, 0x0f0f).selb(r50, r50, r51, r52);
+    a.fsmbi(r37, 0x00ff);
+}
+
+// Gather four packed property bytes for state IDs in r30 into r35.
+fn gather_states(a: &mut SpuAsm) {
+    for reg in [r31, r32, r33, r34] {
+        a.lqx(reg, r24, r30)
+            .rotqby(reg, reg, r30)
+            .rotqbyi(r30, r30, 4);
+    }
+    a.shufb(r35, r31, r32, r50).shufb(r36, r33, r34, r50);
+    a.selb(r35, r35, r36, r37);
+}
+
+fn skylight(a: &mut SpuAsm) {
+    const _: () = assert!(SKY_LEVELS == 8);
+    let group = a.create_label();
+    let level = a.create_label();
+    state_table(a);
+    a.a(r12, r4, r8).il(r11, (SKY_INPUT * 4) as i16);
+    a.mfc_dma(r7, r0, r12, r11, r0, r2);
     a.il(r53, 15).il(r54, 1).il(r55, (SKY_COLUMNS * 4) as i16);
     a.il(r16, (SKY_COLUMNS / 4) as i16)
         .mov(r17, r7)
@@ -184,13 +203,8 @@ fn skylight(a: &mut SpuAsm) {
         .il(r28, SKY_LEVELS as i16)
         .mov(r29, r17);
     a.bind_label(level).lqd(r30, r29, 0);
-    for reg in [r31, r32, r33, r34] {
-        a.lqx(reg, r24, r30)
-            .rotqby(reg, reg, r30)
-            .rotqbyi(r30, r30, 4);
-    }
-    a.shufb(r35, r31, r32, r50).shufb(r36, r33, r34, r50);
-    a.fsmbi(r37, 0x00ff).selb(r35, r35, r36, r37);
+    gather_states(a);
+    a.andi(r35, r35, OPACITY_MASK as i16);
     // Shapes and any column that still has light after eight steps need
     // the PPU's full descent. Nothing below the first zero is observable.
     a.cgti(r38, r35, 15)
@@ -222,6 +236,7 @@ fn surface(a: &mut SpuAsm) {
     const _: () = assert!(WIDTH == 16 && HALF <= 511 && WIDTH * MAX_HEIGHT * 4 <= 32768);
     let up = a.create_label();
     let down = a.create_label();
+    state_table(a);
     a.mpyi(r11, r10, HALF as i16)
         .mpyi(r10, r10, ROW_UNIT as i16);
     // Mailbox reads populate only the preferred word. All four lanes use Y.
@@ -238,7 +253,9 @@ fn surface(a: &mut SpuAsm) {
     // PPU expands it using Pumpkin's WAY_BELOW_MIN_Y sentinel.
     a.bind_label(up);
     for (at, below) in [(0, r40), (16, r41), (32, r42), (48, r43)] {
-        a.lqd(r30, r16, at).shli(r31, below, FIELD_BITS);
+        a.lqd(r30, r16, at);
+        gather_states(a);
+        a.rotmi(r30, r35, -STATE_SHIFT).shli(r31, below, FIELD_BITS);
         a.or(r31, r31, r30).stqd(r31, r16, at);
         a.cgti(r32, below, 0).sf(below, r32, below);
         a.andi(r33, r30, BOUNDARY as i16).cgti(r33, r33, 0);
