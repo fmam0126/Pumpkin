@@ -2,6 +2,8 @@ pub mod engine;
 pub mod runtime;
 pub mod section_flags;
 pub mod sky_light_height;
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+pub mod spe;
 
 mod chunk_access;
 mod occlusion;

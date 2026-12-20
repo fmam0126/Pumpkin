@@ -12,6 +12,8 @@ use crate::generation::height_limit::HeightLimitView;
 use crate::generation::proto_chunk::GenerationCache;
 use crate::lighting::occlusion;
 use crate::lighting::provider::light_in;
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+use crate::lighting::spe;
 use crate::lighting::{opacity_of, sky_descended};
 use pumpkin_data::{BlockDirection, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
@@ -125,13 +127,24 @@ impl SkyLightPropagator {
         let bottom_y = cache.bottom_y() as i32;
 
         let mut surface_heights = [0i32; 18 * 18];
-        for z in start_z..end_z {
-            let lz = (z - start_z) as usize;
-            for x in start_x..end_x {
-                let lx = (x - start_x) as usize;
-                surface_heights[lx * 18 + lz] = exclusive_column_top(cache, x, z);
+        let mut collect_heights = || {
+            for z in start_z..end_z {
+                let lz = (z - start_z) as usize;
+                for x in start_x..end_x {
+                    let lx = (x - start_x) as usize;
+                    surface_heights[lx * 18 + lz] = exclusive_column_top(cache, x, z);
+                }
             }
-        }
+        };
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        let columns = if let Some(scan) = spe::SCAN_SKY.get() {
+            scan(cache.get_center_chunk(), &mut collect_heights)
+        } else {
+            collect_heights();
+            None
+        };
+        #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        collect_heights();
 
         // The centre chunk sits at rim offsets 1..17, so its own columns are already in the table.
         let center_idx = ((cache.size / 2) * cache.size + (cache.size / 2)) as usize;
@@ -151,6 +164,8 @@ impl SkyLightPropagator {
             &surface_heights,
             center_idx,
             sky_fill,
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            columns.as_ref(),
         );
 
         self.seed_shadowed_columns(
@@ -279,6 +294,9 @@ impl SkyLightPropagator {
         surface_heights: &[i32; 18 * 18],
         center_idx: usize,
         sky_fill: SkyFill,
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))] columns: Option<
+            &spe::SkyColumns,
+        >,
     ) {
         for z in start_z..start_z + 18 {
             let chunk_z = z >> 4;
@@ -326,6 +344,13 @@ impl SkyLightPropagator {
                             from_rel_y,
                             fill_end,
                         );
+                        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                        if is_center
+                            && let Some(columns) = columns
+                            && spe::apply_column(c, columns, local_x, local_z, descend_top)
+                        {
+                            continue;
+                        }
                         let map = c.flat_block_map.as_slice();
                         descend_sky_column(
                             &mut c.light.sky_light,

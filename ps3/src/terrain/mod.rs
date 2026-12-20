@@ -9,6 +9,7 @@ use ps3::spu::DmaBuf;
 use pumpkin_world::generation::noise::spe::{
     PLACE_BLOCKS, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
+use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
 
 const NOISE_WORKERS: usize = 2;
@@ -22,6 +23,7 @@ pub struct Kernels {
     pub blocks: bool,
     pub surface: bool,
     pub climate: bool,
+    pub light: bool,
 }
 
 impl Kernels {
@@ -52,6 +54,9 @@ impl Kernels {
                 let _ = PLACE_BLOCKS.set(blocks::place);
                 if self.surface {
                     let _ = SCAN_SURFACE.set(blocks::scan);
+                }
+                if self.light {
+                    let _ = SCAN_SKY.set(blocks::sky);
                 }
             }
         }
@@ -119,6 +124,7 @@ static DEPTH_STATS: Meter = Meter::new("depth", 3);
 static TEMP_STATS: Meter = Meter::new("temp", 4);
 static HUMID_STATS: Meter = Meter::new("humidity", 5);
 static LAND_STATS: Meter = Meter::new("land", 6);
+static SKY_STATS: Meter = Meter::new("sky", 7);
 
 pub fn write_status(text: &mut String) {
     NOISE_STATS.write(text);
@@ -139,6 +145,7 @@ pub fn write_status(text: &mut String) {
         climate.iter().map(|t| t.late).sum::<u32>() + surface.late + depth.late,
         climate.iter().map(|t| t.failed).sum::<u32>() + surface.failed + depth.failed
     );
+    SKY_STATS.write(text);
     // The framebuffer draws the reserved header rows. The TTY also gets
     // individual counts, including on displays with only 18 text rows.
     SURFACE_STATS.write(text);

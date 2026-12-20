@@ -47,3 +47,12 @@ pub const SOLID: u32 = 2;
 pub const LIQUID: u32 = 1;
 pub const BOUNDARY: u32 = 4;
 const _: () = assert!(MAX_HEIGHT < 1 << FIELD_BITS && MAX_HEIGHT / ROW_UNIT < SCAN as usize);
+
+pub const SKY: u8 = SCAN - 2;
+pub const SKY_UPLOAD: u8 = SKY + 1;
+pub const SKY_COLUMNS: usize = WIDTH * WIDTH;
+pub const SKY_LEVELS: usize = 8;
+pub const SKY_INPUT: usize = SKY_LEVELS * SKY_COLUMNS;
+pub const OPACITY_BYTES: usize = u16::MAX as usize + 1;
+const _: () =
+    assert!(SKY_INPUT + OPACITY_BYTES / 4 <= CELLS && MAX_HEIGHT / ROW_UNIT < SKY as usize);

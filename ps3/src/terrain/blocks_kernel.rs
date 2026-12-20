@@ -3,16 +3,19 @@
 use crate::{
     layout::WIDTH,
     terrain_layout::{
-        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, ROW_UNIT, SCAN, SOLID,
+        BOUNDARY, CELLS, COLUMNS, FIELD_BITS, HEADER, LIQUID, MAX_HEIGHT, OPACITY_BYTES, ROW_UNIT,
+        SCAN, SKY, SKY_COLUMNS, SKY_INPUT, SKY_LEVELS, SKY_UPLOAD, SOLID,
     },
 };
 use ps3_spu_asm::{AsmError, SpuAsm, channels, mfc, regs::*};
+
+const OPACITY: usize = 256 * 1024 - OPACITY_BYTES;
 
 pub fn assemble() -> Result<Vec<u8>, AsmError> {
     const INPUT: usize = 0x2000;
     const DATA: usize = INPUT + HEADER * 4;
     const TRANSFERS: usize = 8;
-    const _: () = assert!(DATA + CELLS * 4 <= 256 * 1024);
+    const _: () = assert!(DATA + CELLS * 4 <= OPACITY);
     const _: () = assert!(CELLS * 4 / TRANSFERS <= 16384);
     const _: () = assert!(MAX_HEIGHT / ROW_UNIT <= 255 && COLUMNS.is_multiple_of(TRANSFERS));
 
@@ -25,6 +28,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let put = a.create_label();
     let indices = a.create_label();
     let scan = a.create_label();
+    let sky = a.create_label();
     let reply = a.create_label();
 
     a.il(r0, 0)
@@ -46,6 +50,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.andi(r10, r9, (SCAN - 1) as i16)
         .andi(r15, r9, SCAN as i16)
         .brnz(r15, scan);
+    a.cgti(r15, r10, SKY as i16 - 1).brnz(r15, sky);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
     a.mpyi(r11, r10, (ROW_UNIT * COLUMNS * 4 / TRANSFERS) as i16);
     a.mpyi(r10, r10, (ROW_UNIT / 4) as i16);
@@ -88,12 +93,80 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.bind_label(scan);
     surface(&mut a);
     a.br(reply);
+    a.bind_label(sky);
+    skylight(&mut a);
+    a.br(reply);
     a.bind_label(stop).stop(0x2000).align_16();
     a.bind_label(indices);
     for y in 0..4 {
         a.emit_raw(y);
     }
     a.try_finish()
+}
+
+// Read four state IDs for each depth. Gather opacity bytes from the local
+// table and descend four independent columns in parallel.
+fn skylight(a: &mut SpuAsm) {
+    const _: () = assert!(SKY_LEVELS == 8 && OPACITY_BYTES == 4 * 16384);
+    let resident = a.create_label();
+    let group = a.create_label();
+    let level = a.create_label();
+    a.ila(r24, OPACITY as u32)
+        .a(r12, r4, r8)
+        .il(r11, (SKY_INPUT * 4) as i16);
+    a.mfc_dma(r7, r0, r12, r11, r0, r2);
+    a.ceqi(r15, r10, SKY_UPLOAD as i16).brz(r15, resident);
+    a.a(r12, r12, r11).mov(r13, r24).il(r14, 16384);
+    for _ in 0..4 {
+        a.mfc_dma(r13, r0, r12, r14, r0, r2)
+            .a(r13, r13, r14)
+            .a(r12, r12, r14);
+    }
+    a.bind_label(resident);
+    // Build [0,0,0,id0, 0,0,0,id1, ...] from the preferred bytes.
+    a.li32(r50, 0x8080_8000).li32(r51, 0x8080_8010);
+    a.fsmbi(r52, 0x0f0f).selb(r50, r50, r51, r52);
+    a.il(r53, 15).il(r54, 1).il(r55, (SKY_COLUMNS * 4) as i16);
+    a.il(r16, (SKY_COLUMNS / 4) as i16)
+        .mov(r17, r7)
+        .mov(r18, r7);
+    a.mfc_wait_tag(r1, r15);
+    a.bind_label(group)
+        .mov(r25, r53)
+        .il(r26, 0)
+        .il(r27, 0)
+        .il(r28, SKY_LEVELS as i16)
+        .mov(r29, r17);
+    a.bind_label(level).lqd(r30, r29, 0);
+    for reg in [r31, r32, r33, r34] {
+        a.lqx(reg, r24, r30)
+            .rotqby(reg, reg, r30)
+            .rotqbyi(r30, r30, 4);
+    }
+    a.shufb(r35, r31, r32, r50).shufb(r36, r33, r34, r50);
+    a.fsmbi(r37, 0x00ff).selb(r35, r35, r36, r37);
+    // Shapes and any column that still has light after eight steps need
+    // the PPU's full descent. Nothing below the first zero is observable.
+    a.cgti(r38, r35, 15)
+        .cgti(r39, r25, 0)
+        .and(r38, r38, r39)
+        .or(r27, r27, r38);
+    a.ceqi(r40, r35, 0).ceqi(r41, r25, 15).andc(r40, r40, r41);
+    a.selb(r35, r35, r54, r40)
+        .sf(r42, r35, r25)
+        .cgti(r43, r42, 0)
+        .and(r25, r42, r43);
+    a.shli(r26, r26, 4).or(r26, r26, r25);
+    a.a(r29, r29, r55).ai(r28, r28, -1).brnz(r28, level);
+    a.cgti(r39, r25, 0)
+        .or(r26, r26, r39)
+        .or(r26, r26, r27)
+        .stqd(r26, r18, 0);
+    a.ai(r17, r17, 16)
+        .ai(r18, r18, 16)
+        .ai(r16, r16, -1)
+        .brnz(r16, group);
+    a.sync().mfc_dma(r7, r0, r5, r55, r0, r3);
 }
 
 // One X strip, with 16 adjacent Z values at each Y. Keep all four groups

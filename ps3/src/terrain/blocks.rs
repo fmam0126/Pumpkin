@@ -1,8 +1,9 @@
-use super::{BLOCK_STATS, DEPTH_STATS, Worker, layout::*};
+use super::{BLOCK_STATS, DEPTH_STATS, SKY_STATS, Worker, layout::*};
 use crate::layout::WIDTH;
 use pumpkin_world::{
     generation::noise::spe::{BlockJob, DEPTH_BITS, Place, VisitStrip},
     generation::proto_chunk::{ProtoChunk, surface_boundary},
+    lighting::spe::{self, SkyColumns},
 };
 use std::sync::Mutex;
 
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 pub(super) struct Input {
     header: [u32; HEADER],
     words: [u32; CELLS],
+    opacity_resident: bool,
 }
 
 pub(super) static WORKER: Mutex<Worker<Input, CELLS>> = Mutex::new(Worker::new(
@@ -17,6 +19,7 @@ pub(super) static WORKER: Mutex<Worker<Input, CELLS>> = Mutex::new(Worker::new(
     Input {
         header: [0; HEADER],
         words: [0; CELLS],
+        opacity_resident: false,
     },
 ));
 
@@ -70,6 +73,70 @@ pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
             fill(start..end, None);
         }
     }
+}
+
+/// Pack the top eight states per column. The initial job also uploads a
+/// read-only table indexed by the full 16-bit block state ID.
+pub(super) fn sky(chunk: &ProtoChunk, heights: &mut dyn FnMut()) -> Option<SkyColumns> {
+    const _: () = assert!(SKY_LEVELS == spe::LEVELS);
+    let mut eligible = [false; SKY_COLUMNS];
+    let pending = WORKER.try_lock().ok().and_then(|mut worker| {
+        if !worker.available() {
+            return None;
+        }
+        let input = &mut worker.input;
+        let command = if input.opacity_resident {
+            SKY
+        } else {
+            let lut = &mut input.words[SKY_INPUT..SKY_INPUT + OPACITY_BYTES / 4];
+            for (i, word) in lut.iter_mut().enumerate() {
+                *word =
+                    u32::from_be_bytes(std::array::from_fn(|j| spe::opacity((4 * i + j) as u16)));
+            }
+            input.opacity_resident = true;
+            SKY_UPLOAD
+        };
+        for (i, valid) in eligible.iter_mut().enumerate() {
+            let x = (i % WIDTH) as i32;
+            let z = (i / WIDTH) as i32;
+            let top = chunk.top_block_height_exclusive(x, z) - i32::from(chunk.bottom_y());
+            *valid = (SKY_LEVELS as i32..=i32::from(chunk.height())).contains(&top);
+            for depth in 0..SKY_LEVELS {
+                let raw = if *valid {
+                    chunk
+                        .get_block_state_raw(x, top - 1 - depth as i32, z)
+                        .as_u16()
+                } else {
+                    u16::MAX
+                };
+                input.words[depth * SKY_COLUMNS + i] = u32::from(raw);
+            }
+        }
+        worker.submit_as(command, &SKY_STATS).then_some(worker)
+    });
+    heights();
+    let mut worker = pending?;
+    let mut columns = [spe::UNRESOLVED; SKY_COLUMNS];
+    let mut apply = false;
+    worker.finish(|data, check| {
+        let mut count = 0;
+        for (i, &word) in data[..SKY_COLUMNS].iter().enumerate() {
+            if !eligible[i] || word == spe::UNRESOLVED {
+                continue;
+            }
+            if word & 15 != 0
+                || (check
+                    && !spe::matches_column(chunk, (i % WIDTH) as i32, (i / WIDTH) as i32, word))
+            {
+                return None;
+            }
+            columns[i] = word;
+            count += 1;
+        }
+        apply = !check;
+        Some(count)
+    });
+    apply.then_some(columns)
 }
 
 pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
