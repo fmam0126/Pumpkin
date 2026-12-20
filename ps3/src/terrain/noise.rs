@@ -117,7 +117,7 @@ impl Input {
             columns as u32,
         ]);
         let words = 4 + layers.len() * (Y + height * 4);
-        let command = if words * 4 > 16384 { WIDE_GRID } else { 0 };
+        let command = (MAX_Y + (words * 4).div_ceil(COORD_BYTES)) as u8;
         Some(command | if refresh { REFRESH } else { 0 })
     }
 }

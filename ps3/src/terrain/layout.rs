@@ -20,9 +20,10 @@ const _: () = assert!(NOISE_OUT * 4 <= 16384);
 const _: () = assert!(Y + MAX_Y * 4 <= PAGE);
 const _: () = assert!(GRAD + PERM == PAGE && MAX_Y < REFRESH as usize);
 
-// Ordinary Perlin uses one or two coordinate transfers. The first quadword
-// gives the layer count, local table address, rows with height, and columns.
-pub const WIDE_GRID: u8 = REFRESH - 1;
+// Commands above MAX_Y encode the coordinate size in 512-byte units.
+// The first quadword holds layers, table address, rows with height, and columns.
+pub const COORD_SHIFT: i8 = 9;
+pub const COORD_BYTES: usize = 1 << COORD_SHIFT;
 pub const ROW_BITS: i8 = 8;
 pub const FLAT_PAGE: usize = Y + 4;
 pub const FLAT_LAYERS: usize = 20;
@@ -32,8 +33,11 @@ pub const FLAT_CACHE: usize = 0x20000;
 pub const SHORT_STACK: usize = 8;
 pub const CACHE_PAGES: usize = (256 * 1024 - FLAT_CACHE) / (PAGE * 4);
 const _: () = assert!((4 + FLAT_PAGE * FLAT_LAYERS) * 4 <= 16384);
-const _: () = assert!(MAX_Y < WIDE_GRID as usize && 3 * SHORT_STACK + FLAT_LAYERS <= CACHE_PAGES);
-const _: () = assert!(4 + (Y + MAX_Y * 4) * FLAT_LAYERS <= TABLES);
+const _: () = assert!(3 * SHORT_STACK + FLAT_LAYERS <= CACHE_PAGES);
+const _: () = {
+    let units = ((4 + (Y + MAX_Y * 4) * FLAT_LAYERS) * 4).div_ceil(COORD_BYTES);
+    assert!(MAX_Y + units < REFRESH as usize && units * COORD_BYTES <= TABLES * 4);
+};
 
 // Four Z planes per batch. The first DMA reads the 128-byte parameter header.
 pub const BLOCK_PLANES: usize = 4;

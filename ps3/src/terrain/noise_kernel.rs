@@ -3,8 +3,8 @@
 use crate::{
     kernel::{FESD, FRDS, convert, lerp, round},
     terrain_layout::{
-        AMP, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, REFRESH,
-        ROW_BITS, TABLES, WIDE_GRID, X, Y, Z,
+        AMP, COORD_SHIFT, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, MAX_Y, NOISE_IN, NOISE_OUT, OCTAVES,
+        PAGE, REFRESH, ROW_BITS, TABLES, X, Y, Z,
     },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
@@ -29,8 +29,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let job = a.create_label();
     let stop = a.create_label();
     let cached = a.create_label();
-    let wide = a.create_label();
     let normal = a.create_label();
+    let last = a.create_label();
     let upload = a.create_label();
     let evaluate = a.create_label();
     let octave = a.create_label();
@@ -73,10 +73,11 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.bind_label(job)
         .rdch(r9, channels::SPU_RdInMbox)
         .brz(r9, stop);
-    a.mfc_dma(r6, r0, r4, r8, r0, r2);
-    a.andi(r10, r9, (REFRESH - 1) as i16).brz(r10, normal);
-    a.ceqi(r15, r10, WIDE_GRID as i16).brnz(r15, wide);
     a.mov(r12, r6).mov(r13, r4);
+    a.andi(r10, r9, (REFRESH - 1) as i16)
+        .cgti(r15, r10, MAX_Y as i16)
+        .brnz(r15, normal);
+    a.mfc_dma(r6, r0, r4, r8, r0, r2);
     for transfer in 1..(NOISE_IN * 4 / 16384) {
         if transfer == TABLES * 4 / 16384 {
             a.andi(r15, r9, REFRESH as i16).brz(r15, cached);
@@ -95,11 +96,18 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
 
     // Normal-noise tables have their own local-store range. A surface job
     // can never evict the limit tables, even if the reply is late.
-    a.bind_label(wide)
+    a.bind_label(normal)
+        .ai(r15, r10, -(MAX_Y as i16))
+        .shli(r15, r15, COORD_SHIFT)
+        .cgt(r21, r15, r8)
+        .brz(r21, last);
+    a.mfc_dma(r12, r0, r13, r8, r0, r2)
         .a(r12, r6, r8)
         .a(r13, r4, r8)
-        .mfc_dma(r12, r0, r13, r8, r0, r2);
-    a.bind_label(normal).mfc_wait_tag(r1, r15);
+        .sf(r15, r8, r15);
+    a.bind_label(last)
+        .mfc_dma(r12, r0, r13, r15, r0, r2)
+        .mfc_wait_tag(r1, r15);
     a.lqd(r89, r6, 0)
         .rotqbyi(r29, r89, 4)
         .rotqbyi(r90, r89, 8)
