@@ -1,8 +1,10 @@
-//! Three Z planes of one smeared Perlin limit stack. The lanes in a register
+//! Four Z planes of one smeared Perlin limit stack. The lanes in a register
 //! evaluate the near and far Z corners of the same point.
 use crate::{
     kernel::{FESD, FRDS, convert, lerp, round},
-    terrain_layout::{AMP, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES, X, Y, Z},
+    terrain_layout::{
+        AMP, GRAD, GRID, NOISE_IN, NOISE_OUT, OCTAVES, PAGE, PLANES, REFRESH, TABLES, X, Y, Z,
+    },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
 
@@ -25,6 +27,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let mut a = SpuAsm::new();
     let job = a.create_label();
     let stop = a.create_label();
+    let cached = a.create_label();
     let octave = a.create_label();
     let z = a.create_label();
     let x = a.create_label();
@@ -67,12 +70,18 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .brz(r9, stop);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
     a.mov(r12, r6).mov(r13, r4);
-    for _ in 1..(NOISE_IN * 4 / 16384) {
+    for transfer in 1..(NOISE_IN * 4 / 16384) {
+        if transfer == TABLES * 4 / 16384 {
+            a.andi(r10, r9, REFRESH as i16).brz(r10, cached);
+        }
         a.a(r12, r12, r8)
             .a(r13, r13, r8)
             .mfc_dma(r12, r0, r13, r8, r0, r2);
     }
-    a.andi(r10, r9, 255).il(r34, OCTAVES as i16).mov(r19, r6);
+    a.bind_label(cached).ila(r29, INPUT + (TABLES * 4) as u32);
+    a.andi(r10, r9, (REFRESH - 1) as i16)
+        .il(r34, OCTAVES as i16)
+        .mov(r19, r6);
     a.mfc_wait_tag(r1, r15);
     a.bind_label(octave)
         .mov(r35, r7)
@@ -80,7 +89,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .il(r31, PLANES as i16);
     a.lqd(r23, r19, (AMP * 4) as i16);
     convert(&mut a, FESD, r23, r23);
-    a.a(r27, r19, r14).ceqi(r63, r34, OCTAVES as i16);
+    a.a(r27, r29, r14).ceqi(r63, r34, OCTAVES as i16);
     a.bind_label(z).lqd(r22, r16, (Z * 4) as i16);
     alpha(&mut a, r26, r22);
     a.mov(r17, r19).il(r32, GRID as i16);
@@ -90,8 +99,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.bind_label(y).lqd(r21, r18, (Y * 4) as i16);
     alpha(&mut a, r25, r21);
     a.a(r37, r28, r21).a(r38, r20, r21);
-    lookup(&mut a, r39, r19, r37);
-    lookup(&mut a, r40, r19, r38);
+    lookup(&mut a, r39, r29, r37);
+    lookup(&mut a, r40, r29, r38);
     a.shufb(r44, r20, r21, r80);
 
     // Each gradient has two signed unit components. Select those terms from
@@ -129,7 +138,10 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.ai(r18, r18, 16).ai(r33, r33, -1).brnz(r33, y);
     a.ai(r17, r17, 16).ai(r32, r32, -1).brnz(r32, x);
     a.ai(r16, r16, 16).ai(r31, r31, -1).brnz(r31, z);
-    a.a(r19, r19, r11).ai(r34, r34, -1).brnz(r34, octave);
+    a.a(r19, r19, r11)
+        .a(r29, r29, r11)
+        .ai(r34, r34, -1)
+        .brnz(r34, octave);
 
     // The PPU consumes only the valid words of the last quadword.
     a.mpyi(r73, r10, (PLANES * GRID) as i16)

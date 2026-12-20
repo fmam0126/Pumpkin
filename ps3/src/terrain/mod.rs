@@ -101,9 +101,9 @@ pub fn write_status(text: &mut String) {
     BLOCK_STATS.write(text);
 }
 
-type NoiseWorker = Worker<[u32; layout::NOISE_IN], { layout::NOISE_OUT }>;
+type NoiseWorker = Worker<noise::Input, { layout::NOISE_OUT }>;
 static NOISE: [Mutex<NoiseWorker>; NOISE_WORKERS] =
-    [const { Mutex::new(Worker::new(&NOISE_STATS, [0; layout::NOISE_IN])) }; NOISE_WORKERS];
+    [const { Mutex::new(Worker::new(&NOISE_STATS, noise::Input::EMPTY)) }; NOISE_WORKERS];
 
 pub fn shutdown() {
     blocks::WORKER

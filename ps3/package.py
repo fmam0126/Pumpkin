@@ -21,8 +21,8 @@ def main():
     experiment.add_argument("--terrain", action="store_true", help="Package the noise and placement test")
     args = parser.parse_args()
     if args.terrain:
-        dist, title_id, version = DIST / "terrain", "PMGN32604", "01.06"
-        title, filename = "Pumpkin - Terrain Test", "Pumpkin-Terrain.pkg"
+        dist, title_id, version = DIST / "terrain-107", "PMGN32605", "01.07"
+        title, filename = "Pumpkin - Terrain 1.07", "Pumpkin-Terrain-107.pkg"
     elif args.density:
         dist, title_id, version = DIST / "density", "PMDN32604", "01.05"
         title, filename = "Pumpkin - Density Test", "Pumpkin-Density.pkg"
