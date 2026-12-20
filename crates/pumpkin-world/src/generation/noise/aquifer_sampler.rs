@@ -54,6 +54,22 @@ pub enum AquiferSampler {
     Aquifer(WorldAquiferSampler),
 }
 
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+impl AquiferSampler {
+    /// At or above this height a non-positive density always gives air.
+    /// Preserve the ordinary sampler's lazy first query and cached estimate.
+    pub(super) fn air_from(&self) -> Option<i32> {
+        match self {
+            Self::SeaLevel(s) => Some(s.level_sampler.air_from()),
+            Self::Aquifer(s) => Some(
+                s.fluid_level_sampler
+                    .air_from()
+                    .max(s.skip_sampling_above_y?.saturating_add(1)),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarverAquiferResult {
     pub state: Option<&'static BlockState>,

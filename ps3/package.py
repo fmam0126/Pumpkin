@@ -18,8 +18,12 @@ def main():
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--spe", action="store_true", help="Package the SPE palette test")
     experiment.add_argument("--density", action="store_true", help="Package the SPE terrain test")
+    experiment.add_argument("--terrain", action="store_true", help="Package the noise and placement test")
     args = parser.parse_args()
-    if args.density:
+    if args.terrain:
+        dist, title_id, version = DIST / "terrain", "PMGN32604", "01.06"
+        title, filename = "Pumpkin - Terrain Test", "Pumpkin-Terrain.pkg"
+    elif args.density:
         dist, title_id, version = DIST / "density", "PMDN32604", "01.05"
         title, filename = "Pumpkin - Density Test", "Pumpkin-Density.pkg"
     elif args.spe:

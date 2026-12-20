@@ -1,25 +1,28 @@
 //! The terrain build adds independent raw SPUs to the two density workers.
 
+mod blocks;
 mod layout;
 mod noise;
 
 use crate::mailbox::{Mailbox, STALLED};
 use ps3::spu::DmaBuf;
-use pumpkin_world::generation::noise::spe::SAMPLE_NOISE;
+use pumpkin_world::generation::noise::spe::{PLACE_BLOCKS, SAMPLE_NOISE};
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
 
 const NOISE_WORKERS: usize = 2;
 const _: () = assert!(layout::PLANES < layout::GRID);
 const NOISE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noise.spu"));
-const _: () = assert!(NOISE_CODE.len() <= 0x1000);
+const BLOCK_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blocks.spu"));
+const _: () = assert!(NOISE_CODE.len() <= 0x1000 && BLOCK_CODE.len() <= 0x1000);
 
 pub struct Kernels {
     pub noise: bool,
+    pub blocks: bool,
 }
 
 impl Kernels {
     pub fn count(&self) -> u32 {
-        u32::from(self.noise) * NOISE_WORKERS as u32
+        u32::from(self.noise) * NOISE_WORKERS as u32 + u32::from(self.blocks)
     }
 
     pub fn start(&self, verify: bool) {
@@ -32,9 +35,17 @@ impl Kernels {
                 let _ = SAMPLE_NOISE.set(noise::sample);
             }
         }
+        if self.blocks {
+            let mut worker = blocks::WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            worker.start(BLOCK_CODE, verify);
+            if worker.active {
+                let _ = PLACE_BLOCKS.set(blocks::place);
+            }
+        }
         tracing::info!(
-            "SPE terrain ready, noise {}, verify all = {verify}",
+            "SPE terrain ready, noise {}, blocks {}, verify all = {verify}",
             NOISE_STATS.totals.lock().active,
+            BLOCK_STATS.totals.lock().active,
         );
     }
 }
@@ -83,9 +94,11 @@ impl Meter {
 }
 
 static NOISE_STATS: Meter = Meter::new("noise");
+static BLOCK_STATS: Meter = Meter::new("blocks");
 
 pub fn write_status(text: &mut String) {
     NOISE_STATS.write(text);
+    BLOCK_STATS.write(text);
 }
 
 type NoiseWorker = Worker<[u32; layout::NOISE_IN], { layout::NOISE_OUT }>;
@@ -93,6 +106,10 @@ static NOISE: [Mutex<NoiseWorker>; NOISE_WORKERS] =
     [const { Mutex::new(Worker::new(&NOISE_STATS, [0; layout::NOISE_IN])) }; NOISE_WORKERS];
 
 pub fn shutdown() {
+    blocks::WORKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shutdown();
     for slot in &NOISE {
         slot.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     }

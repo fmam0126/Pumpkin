@@ -105,7 +105,62 @@ The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
 executable size. The desktop profile is unchanged.
 
-### Optional SPE terrain experiment
+### Optional SPE noise and base block experiment
+
+**Pumpkin - Terrain Test** (01.06, `PMGN32604`) has its own world and
+configuration in `/dev_hdd0/data/PUMPKNGEN`. The LAN and Density Test
+installations keep their existing files. Use the same trusted LAN setup.
+
+```sh
+python ps3/build.py --terrain
+python3 ps3/package.py --terrain
+```
+
+Open `ps3/dist/terrain/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain/Pumpkin-Terrain.pkg` on custom firmware.
+
+1. Start with no mode file. Join and walk into new terrain. The first two
+   **SPE** rows track interpolation. The next two show **noise 2** and
+   **blocks 1** when all five workers started. In verification mode the
+   checked counts should rise, with zero used values and zero failures.
+2. Quit and let Pumpkin save. Put the single word `both` in
+   `/dev_hdd0/data/PUMPKNGEN/density-mode.txt` with multiMAN. Relaunch
+   and explore more new terrain. All three used counts should now rise
+   after the initial checks. Existing terrain can load without new jobs.
+3. If a worker fails, save the log or photograph the counters. Stop the
+   server and use `0` for PPU-only generation. Removing the mode file
+   restores verification for this title.
+
+| File contents | Work sent to the SPEs |
+| --- | --- |
+| `verify` or no file | Check every on-time result and keep PPU output |
+| `both` | Two interpolation workers, two noise workers and one block worker |
+| `noise` or `blocks` | Two interpolation workers plus just the named work |
+| `1` or `2` | Interpolation only, with the chosen worker count |
+| `0` | None |
+
+Each noise worker evaluates three of five Z planes in one of the two
+sixteen-octave limit fields of blended noise. The PPU prepares coordinates
+and permutation tables, samples the other two planes and the main field,
+and computes the final blend. Other density functions keep their usual path.
+
+The block worker selects the generator's default solid or guaranteed air
+for eligible cells in up to twelve of the sixteen Z planes. The PPU handles
+uncertain cells, fluids, ore decisions and all world writes in original
+order, including heightmaps and light sources. The block counters count
+only definitive decisions. The noise counters count individual limit-field
+samples. Both are cumulative. A late job immediately falls back to PPU
+work. A failed comparison, invalid result, wrong token or persistent stall
+disables that worker. Active modes check the first usable result from
+each worker. Only verification mode checks every timely reply.
+
+Compare modes with the same seed, starting save, client route and settings.
+Record the five-second windows during login and border crossings. Compare
+`DENS final` and `blocks` milliseconds per completed job, tick spikes,
+free memory and the time the client waits for new chunks. Do not use
+verification mode for performance measurements.
+
+### Optional SPE interpolation experiment
 
 Build and package **Pumpkin - Density Test** (01.05, `PMDN32604`) separately.
 The build tools are listed below.

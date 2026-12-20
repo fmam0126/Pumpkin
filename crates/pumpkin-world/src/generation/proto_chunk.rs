@@ -1,4 +1,5 @@
 use crate::generation::structure::placement::StructureStartLookup;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use pumpkin_data::block_properties::is_air;
@@ -19,6 +20,8 @@ use pumpkin_util::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+use super::noise::spe::{self, Decisions};
 use super::{
     GlobalRandomConfig, biome_coords,
     blender::{Blender, BlenderImpl},
@@ -126,6 +129,11 @@ pub struct StandardChunkFluidLevelSampler {
 }
 
 impl StandardChunkFluidLevelSampler {
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(super) const fn air_from(&self) -> i32 {
+        self.top_fluid.max_y_exclusive()
+    }
+
     #[must_use]
     pub fn new(top_fluid: FluidLevel, bottom_fluid: FluidLevel) -> Self {
         let bottom_y = top_fluid
@@ -1574,29 +1582,53 @@ impl ProtoChunk {
         #[cfg(target_vendor = "ps3")]
         let placement = std::time::Instant::now();
 
-        for z in 0..volume.size_z {
-            let block_z = volume.block_z(z);
-            for x in 0..volume.size_x {
-                let block_x = volume.block_x(x);
-                for y in (0..volume.size_y).rev() {
-                    let block_y = volume.block_y(y);
-                    let index = volume.index_unchecked(x, y, z);
-                    let block_state = noise_sampler
-                        .sample_block_state(
-                            ore_random_deriver,
-                            &Vector3::new(block_x, block_y, block_z),
-                            densities.density[index],
-                            densities.vein_sample(index).as_ref(),
-                            surface_height_estimate_sampler,
-                        )
-                        .unwrap_or(generator.default_block);
-                    // Noise is the first stage to place blocks, so air is already there.
-                    if block_state.id != BlockStateId::AIR {
-                        self.set_block_state(block_x, block_y, block_z, block_state);
+        let mut place = |sampler: &mut ChunkNoiseGenerator<'_>,
+                         planes: Range<usize>,
+                         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                         mut decisions: Option<&mut Decisions<'_>>| {
+            for z in planes {
+                let block_z = volume.block_z(z);
+                for x in 0..volume.size_x {
+                    let block_x = volume.block_x(x);
+                    for y in (0..volume.size_y).rev() {
+                        let block_y = volume.block_y(y);
+                        let index = volume.index_unchecked(x, y, z);
+                        let mut sample = || {
+                            sampler
+                                .sample_block_state(
+                                    ore_random_deriver,
+                                    &Vector3::new(block_x, block_y, block_z),
+                                    densities.density[index],
+                                    densities.vein_sample(index).as_ref(),
+                                    surface_height_estimate_sampler,
+                                )
+                                .unwrap_or(generator.default_block)
+                        };
+                        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                        let block_state = if let Some(band) = decisions.as_deref_mut() {
+                            band.select(index, generator.default_block, sample)
+                        } else {
+                            sample()
+                        };
+                        #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+                        let block_state = sample();
+                        // Noise is the first stage to place blocks, so air is already there.
+                        if block_state.id != BlockStateId::AIR {
+                            self.set_block_state(block_x, block_y, block_z, block_state);
+                        }
                     }
                 }
             }
-        }
+        };
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        spe::place_blocks(
+            noise_sampler,
+            &densities.density,
+            generator.default_block,
+            &mut place,
+        );
+        #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        place(noise_sampler, 0..volume.size_z);
         #[cfg(target_vendor = "ps3")]
         {
             let elapsed = placement.elapsed();
