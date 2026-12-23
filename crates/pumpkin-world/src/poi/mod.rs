@@ -524,6 +524,8 @@ fn sections_at_distance(section: SectionPos, distance: i32) -> Vec<SectionPos> {
 pub struct PoiStorage {
     /// Path to the poi folder
     folder: PathBuf,
+    #[cfg(any(target_vendor = "ps3", test))]
+    empty_at_open: bool,
     /// Loaded regions, keyed by (`region_x`, `region_z`)
     regions: FxHashMap<(i32, i32), PoiRegion>,
 }
@@ -532,6 +534,11 @@ impl PoiStorage {
     #[must_use]
     pub fn new(poi_folder: PathBuf) -> Self {
         Self {
+            // A cold HDD lookup during the first PS3 tick can take seconds.
+            // Only skip it when the directory was positively empty at startup.
+            #[cfg(any(target_vendor = "ps3", test))]
+            empty_at_open: std::fs::read_dir(&poi_folder)
+                .is_ok_and(|mut entries| entries.next().is_none()),
             folder: poi_folder,
             regions: FxHashMap::default(),
         }
@@ -548,6 +555,11 @@ impl PoiStorage {
     }
 
     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
+        // Regions created by this storage stay in the map even after saving.
+        #[cfg(any(target_vendor = "ps3", test))]
+        if self.empty_at_open {
+            return self.regions.entry((rx, rz)).or_default();
+        }
         let path = self.region_path(rx, rz);
         self.regions.entry((rx, rz)).or_insert_with(|| {
             PoiRegion::load(&path).unwrap_or_else(|e| {
@@ -1060,11 +1072,10 @@ mod tests {
     }
 
     #[test]
-    fn poi_storage_mca() {
-        let dir = std::env::temp_dir().join("pumpkin_poi_mca_test");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut storage = PoiStorage::new(dir.join("poi"));
+    fn poi_storage_mca() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut storage = PoiStorage::new(dir.path().to_owned());
+        assert!(storage.empty_at_open);
 
         storage.add_portal(BlockPos(Vector3::new(100, 64, 100)));
         storage.add_portal(BlockPos(Vector3::new(110, 64, 100)));
@@ -1077,14 +1088,15 @@ mod tests {
         );
         assert_eq!(results.len(), 2);
 
-        storage.save_all().unwrap();
+        storage.save_all()?;
 
         // Verify .mca file was created
-        let mca_path = dir.join("poi").join("r.0.0.mca");
+        let mca_path = dir.path().join("r.0.0.mca");
         assert!(mca_path.exists());
 
         // Reload and verify
-        let mut storage2 = PoiStorage::new(dir.join("poi"));
+        let mut storage2 = PoiStorage::new(dir.path().to_owned());
+        assert!(!storage2.empty_at_open);
         let results2 = storage2.get_in_square(
             BlockPos(Vector3::new(105, 64, 100)),
             16,
@@ -1092,7 +1104,7 @@ mod tests {
         );
         assert_eq!(results2.len(), 2);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

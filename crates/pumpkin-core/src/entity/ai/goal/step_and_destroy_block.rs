@@ -7,7 +7,9 @@ use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::particle::Particle;
 use pumpkin_data::{Block, BlockStateId};
+use pumpkin_util::math::get_section_cord;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
@@ -53,6 +55,33 @@ impl<S: Stepping, M: MoveToTargetPos> StepAndDestroyBlockGoal<S, M> {
             max_y_difference,
         )
     }
+
+    fn target_may_exist(&self, world: &World, origin: BlockPos) -> bool {
+        // Missing chunks read as air. A palette hit still needs the ordered position search.
+        if self.target_block.id == Block::AIR.id {
+            return true;
+        }
+        let radius = self.move_to_target_pos_goal.range - 1;
+        let chunks = |v| get_section_cord(v - radius)..=get_section_cord(v + radius);
+        for x in chunks(origin.0.x) {
+            for z in chunks(origin.0.z) {
+                let found = world.level.read_chunk_sync(&Vector2::new(x, z), |chunk| {
+                    chunk.section.with_blocks(|sections| {
+                        sections.iter().any(|palette| {
+                            palette.contains_matching(|id| {
+                                Block::from_state_id(id).id == self.target_block.id
+                            })
+                        })
+                    })
+                });
+                if found.unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn tweak_to_proper_pos(&self, pos: BlockPos, world: &World) -> Option<BlockPos> {
         if world.get_block(&pos).id == self.target_block.id {
             Some(pos)
@@ -93,7 +122,10 @@ impl<S: Stepping + Send + Sync, M: MoveToTargetPos + Send + Sync> Goal
         } else if self.move_to_target_pos_goal.cooldown > 0 {
             self.move_to_target_pos_goal.cooldown -= 1;
             false
-        } else if self.move_to_target_pos_goal.find_target_pos(mob) {
+        } else if (!cfg!(any(target_vendor = "ps3", test))
+            || self.target_may_exist(&world, mob.get_entity().block_pos.load()))
+            && self.move_to_target_pos_goal.find_target_pos(mob)
+        {
             self.move_to_target_pos_goal.cooldown = to_goal_ticks(MAX_COOLDOWN);
             true
         } else {

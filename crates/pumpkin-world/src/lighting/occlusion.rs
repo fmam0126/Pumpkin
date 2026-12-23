@@ -5,7 +5,7 @@
 
 use pumpkin_data::block_properties::COLLISION_SHAPES;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
-use pumpkin_util::math::boundingbox::BoundingBox;
+use rustc_hash::FxHashMap;
 use std::sync::LazyLock;
 
 pub const fn uses_shape_for_light_occlusion(state: &BlockState) -> bool {
@@ -40,20 +40,19 @@ struct FaceTable {
 }
 
 /// Vanilla `getOcclusionShape`: the outline shape, except where a block class overrides it.
-fn occlusion_boxes(state: &BlockState) -> impl Iterator<Item = &'static BoundingBox> {
+fn occlusion_shape_ids(state: &BlockState) -> &'static [u16] {
     let block = Block::from_state_id(state.id);
     // `LecternBlock` and `SculkShriekerBlock` override `getOcclusionShape` with their
     // collision shape.
-    let shapes = if block == &Block::LECTERN || block == &Block::SCULK_SHRIEKER {
+    if block == &Block::LECTERN || block == &Block::SCULK_SHRIEKER {
         state.collision_shapes
     } else {
         state.outline_shapes
-    };
-    shapes.iter().map(|&id| &COLLISION_SHAPES[id as usize])
+    }
 }
 
 /// Vanilla `VoxelShape.getFaceShape`: the slice of the shape that lies on `face`.
-fn face_mask(state: &BlockState, face: BlockDirection) -> FaceMask {
+fn face_mask(shapes: &[u16], face: BlockDirection) -> FaceMask {
     let axis = match face {
         BlockDirection::Down | BlockDirection::Up => 1,
         BlockDirection::North | BlockDirection::South => 2,
@@ -76,7 +75,8 @@ fn face_mask(state: &BlockState, face: BlockDirection) -> FaceMask {
     };
 
     let mut mask = [0u64; 4];
-    for shape in occlusion_boxes(state) {
+    for &id in shapes {
+        let shape = &COLLISION_SHAPES[id as usize];
         let touches = if positive {
             coord(&shape.max, axis) > 0.999_999_9
         } else {
@@ -108,6 +108,7 @@ static FACE_TABLE: LazyLock<FaceTable> = LazyLock::new(|| {
     let mut faces = vec![Faces::default(); count].into_boxed_slice();
     let mut partial = vec![[0u16; 6]; count].into_boxed_slice();
     let mut masks: Vec<FaceMask> = Vec::new();
+    let mut by_shape = FxHashMap::default();
     for raw in 0..count {
         let Some(state_id) = BlockStateId::new(raw as u16) else {
             continue;
@@ -116,8 +117,16 @@ static FACE_TABLE: LazyLock<FaceTable> = LazyLock::new(|| {
         if !uses_shape_for_light_occlusion(state) {
             continue;
         }
+        // Different block states often share all six faces. Rasterize each shape list once.
+        let shapes = occlusion_shape_ids(state);
+        if let Some(&previous) = by_shape.get(shapes) {
+            faces[raw] = faces[previous];
+            partial[raw] = partial[previous];
+            continue;
+        }
+        by_shape.insert(shapes, raw);
         for face in BlockDirection::all() {
-            let mask = face_mask(state, face);
+            let mask = face_mask(shapes, face);
             if mask == FULL_MASK {
                 faces[raw].0 |= 1 << face as u16;
             } else if mask != [0; 4] {

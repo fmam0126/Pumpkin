@@ -24,7 +24,9 @@ pub(super) struct Group {
 
 impl Group {
     pub fn start(kernel: &[u8], input: u64, output: u64) -> Result<Self, Box<dyn Error>> {
-        let mut bytes = DmaBuf::new([0u8; ADDRESSES + 128]);
+        // On the Slim, LV2 left the loader in local store when the COPY
+        // source was on the PPU stack. Keep it in aligned heap memory.
+        let mut bytes = Box::new(DmaBuf::new([0u8; ADDRESSES + 128]));
         bytes[..kernel.len()].copy_from_slice(kernel);
         for (word, ea) in
             bytes[ADDRESSES..]
@@ -65,8 +67,8 @@ impl Group {
             thread: 0,
         };
         REPLY.store(0, Ordering::Relaxed);
-        // SAFETY: LV2 loads the aligned COPY segment at group start. All
-        // descriptors and the source image stay live until start returns.
+        // SAFETY: The COPY segment and its backing memory stay live through
+        // the startup handshake. This group is never restarted.
         unsafe {
             let rc = raw::sys_spu_thread_group_create(&mut worker.group, 1, PRIORITY, &group_attr);
             if rc != CELL_OK {
