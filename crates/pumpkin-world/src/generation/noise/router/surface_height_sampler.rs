@@ -1,8 +1,10 @@
 use pumpkin_data::noise_router::WrapperType;
 use pumpkin_util::math::vector3::Vector3;
 use rustc_hash::FxHashMap;
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::generation::{biome_coords, positions::chunk_pos};
+use crate::generation::{biome_coords, generator::VanillaGenerator, positions::chunk_pos};
 
 use super::{
     chunk_density_function::{Cache, ChunkSpecificNoiseFunctionComponent},
@@ -32,6 +34,40 @@ impl SurfaceHeightSamplerBuilderOptions {
     }
 }
 
+/// Direct-mapped cache of the generator's preliminary heights, before structure blending.
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+pub(crate) struct HeightCache(Box<[AtomicI64]>);
+
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+impl HeightCache {
+    // A 16 by 16 chunk window, one slot per biome column, costs 32 KiB per generator.
+    const SIDE: usize = 64;
+
+    pub(crate) fn new() -> Self {
+        Self((0..Self::SIDE.pow(2)).map(|_| AtomicI64::new(0)).collect())
+    }
+
+    fn estimate(&self, x: i32, z: i32, compute: impl FnOnce() -> i32) -> i32 {
+        use crate::generation::positions::block_pos;
+        let index = |pos| biome_coords::from_block(pos) as usize % Self::SIDE;
+        let slot = &self.0[index(x) * Self::SIDE + index(z)];
+        // Key and result are one atomic value. Racing replacements can only cause misses.
+        let value = slot.load(Ordering::Relaxed);
+        if value != 0 && block_pos::unpack_x(value) == x && block_pos::unpack_z(value) == z {
+            return block_pos::unpack_y(value);
+        }
+        let y = compute();
+        let packed = block_pos::packed(i64::from(x), i64::from(y), i64::from(z));
+        if block_pos::unpack_x(packed) == x
+            && block_pos::unpack_z(packed) == z
+            && block_pos::unpack_y(packed) == y
+        {
+            slot.store(packed, Ordering::Relaxed);
+        }
+        y
+    }
+}
+
 pub struct SurfaceHeightEstimateSampler<'a> {
     minimum_y: i32,
     maximum_y: i32,
@@ -39,15 +75,44 @@ pub struct SurfaceHeightEstimateSampler<'a> {
 
     base: &'a ProtoSurfaceEstimator,
     component_stack: Option<Box<[ChunkNoiseFunctionComponent<'a>]>>,
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    nearby: Option<&'a HeightCache>,
 
     // TODO: Can this be a flat map? I think the aquifer sampler samples outside of the chunk
     cache: FxHashMap<u64, i32>,
 }
 
 impl<'a> SurfaceHeightEstimateSampler<'a> {
+    pub(crate) fn for_generator(
+        generator: &'a VanillaGenerator,
+        cache: FxHashMap<u64, i32>,
+    ) -> Self {
+        let shape = &generator.settings.shape;
+        let options = SurfaceHeightSamplerBuilderOptions::new(
+            i32::from(shape.min_y),
+            shape.max_y() as i32,
+            shape.vertical_cell_block_count() as usize,
+        );
+        let sampler =
+            Self::generate_with_cache(&generator.base_router.surface_estimator, &options, cache);
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        let sampler = Self {
+            nearby: Some(&generator.terrain_cache.heights),
+            ..sampler
+        };
+        sampler
+    }
+
     pub fn estimate_height(&mut self, block_x: i32, block_z: i32) -> i32 {
         let biome_aligned_x = biome_coords::to_block(biome_coords::from_block(block_x));
         let biome_aligned_z = biome_coords::to_block(biome_coords::from_block(block_z));
+
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if let Some(nearby) = self.nearby {
+            return nearby.estimate(biome_aligned_x, biome_aligned_z, || {
+                self.calculate_height_estimate(biome_aligned_x, biome_aligned_z)
+            });
+        }
 
         let packed_column = chunk_pos::packed(biome_aligned_x as u64, biome_aligned_z as u64);
         if let Some(&estimate) = self.cache.get(&packed_column) {
@@ -117,6 +182,8 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
         Self {
             base,
             component_stack: None,
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            nearby: None,
 
             maximum_y: build_options.maximum_y,
             minimum_y: build_options.minimum_y,
@@ -179,4 +246,17 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
     pub fn into_cache(self) -> FxHashMap<u64, i32> {
         self.cache
     }
+}
+
+#[test]
+fn preliminary_heights_do_not_alias_wrapped_columns() {
+    let cache = HeightCache::new();
+    assert_eq!(cache.estimate(0, 0, || -64), -64);
+    assert_eq!(cache.estimate(-4, 0, || -32), -32);
+    assert_eq!(cache.estimate(-4, 0, || 8), -32);
+    assert_eq!(cache.estimate(252, 0, || 90), 90);
+    assert_eq!(cache.estimate(-4, 0, || -32), -32);
+    // Positions outside the packed range must not overwrite an in-range neighbor.
+    assert_eq!(cache.estimate((1 << 26) - 4, 0, || 100), 100);
+    assert_eq!(cache.estimate(-4, 0, || 8), -32);
 }

@@ -12,6 +12,79 @@ use crate::{
     },
 };
 
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+pub(crate) enum PreparedRule<'a> {
+    Block(&'static BlockState),
+    Ore(&'a pumpkin_data::material_rule::OreVeinMaterialRule),
+    AboveSurface(&'a MaterialRule),
+    Gradient(
+        &'a pumpkin_data::material_rule::VerticalGradientMaterialCondition,
+        &'a MaterialRule,
+    ),
+    Other(&'a MaterialRule),
+}
+
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+impl<'a> PreparedRule<'a> {
+    /// Flatten only unconditional sequences. Nested rules still run after their guard.
+    pub(crate) fn collect(
+        rule: &'a MaterialRule,
+        biomes: &crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood,
+        out: &mut Vec<Self>,
+    ) {
+        use pumpkin_data::material_rule::MaterialCondition;
+
+        match rule {
+            MaterialRule::Sequence(sequence) => {
+                for child in sequence.sequence {
+                    Self::collect(child, biomes, out);
+                }
+            }
+            MaterialRule::Block(block) => out.push(Self::Block(block.result_state)),
+            MaterialRule::OreVein(ore) => out.push(Self::Ore(ore)),
+            MaterialRule::Condition(condition) => match &condition.if_true {
+                MaterialCondition::Biome(biome)
+                    if !biome.biome_is.iter().any(|b| biomes.contains_biome(b.id)) => {}
+                MaterialCondition::AbovePreliminarySurface(_) => {
+                    out.push(Self::AboveSurface(condition.then_run));
+                }
+                MaterialCondition::VerticalGradient(gradient) => {
+                    out.push(Self::Gradient(gradient, condition.then_run));
+                }
+                _ => out.push(Self::Other(rule)),
+            },
+            _ => out.push(Self::Other(rule)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(
+        &self,
+        chunk: &mut ProtoChunk,
+        context: &mut MaterialRuleContext,
+        heights: &mut SurfaceHeightEstimateSampler,
+    ) -> Option<&'static BlockState> {
+        let rule = match self {
+            Self::Block(state) => return Some(*state),
+            Self::Ore(ore) => return context.try_apply_ore_vein(ore),
+            Self::AboveSurface(rule) => {
+                if !super::SurfaceMaterialCondition::test(context, heights) {
+                    return None;
+                }
+                rule
+            }
+            Self::Gradient(gradient, rule) => {
+                if !super::test_vertical_gradient(gradient, context) {
+                    return None;
+                }
+                rule
+            }
+            Self::Other(rule) => rule,
+        };
+        try_apply_material_rule(rule, chunk, context, heights)
+    }
+}
+
 pub fn try_apply_material_rule(
     rule: &MaterialRule,
     chunk: &mut ProtoChunk,

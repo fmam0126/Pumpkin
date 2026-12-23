@@ -103,6 +103,15 @@ pub(super) fn pack(indices: &[u8], bits: u8) -> Option<Box<[i64]>> {
     Some(words)
 }
 
+pub(super) fn can_rank(height: usize, points: usize) -> bool {
+    let vectors = COLUMNS + height / 4 + points;
+    height.is_multiple_of(ROW_UNIT)
+        && (ROW_UNIT..=MAX_HEIGHT).contains(&height)
+        && vectors * 16 <= 16 * 1024
+        && COLUMNS * height + vectors * 4 <= CELLS
+        && WORKER.try_lock().is_ok_and(|mut worker| worker.available())
+}
+
 pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
     // The caller has already placed plane zero to populate the aquifer
     // cache. Each of the three remaining groups starts with one PPU plane.
@@ -135,6 +144,26 @@ pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
         input.header[..4].fill(job.default_id);
         input.header[4..8].fill(job.air_id);
         input.header[8..12].fill(job.air_from as u32);
+        // Zero disables the optional DMA, including tall worlds with a full input buffer.
+        input.header[12] = 0;
+        if let Some(grid) = &job.grid {
+            let begin = start * WIDTH;
+            // Send only this band's columns. Layer offsets and aquifer points are shared.
+            let rest = &grid.data[WIDTH * WIDTH..];
+            let size = COLUMNS + rest.len();
+            debug_assert!(size * 16 <= 16 * 1024 && len + size * 4 <= CELLS);
+            let target = &mut input.words[len..len + size * 4];
+            target[..4 * COLUMNS].copy_from_slice(grid.data[begin..begin + COLUMNS].as_flattened());
+            target[4 * COLUMNS..].copy_from_slice(rest.as_flattened());
+            input.header[12..16].copy_from_slice(&[
+                ((HEADER + len) * 4) as u32,
+                (size * 16) as u32,
+                grid.z_stride * 16,
+                grid.x_stride * 16,
+            ]);
+            input.header[16..20].fill(grid.bottom as u32);
+            input.header[20..24].fill(((COLUMNS + height / 4) * 16) as u32);
+        }
         for (word, value) in input
             .words
             .iter_mut()

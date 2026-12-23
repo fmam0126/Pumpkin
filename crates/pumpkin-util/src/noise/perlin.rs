@@ -461,6 +461,11 @@ pub mod spe {
         pub const fn permutations(&self) -> &[u8; 256] {
             &self.noise.perms
         }
+
+        #[must_use]
+        pub const fn vertical_parameters(&self) -> [u64; 2] {
+            [self.noise.offset_y.to_bits(), self.fudge_y_scale.to_bits()]
+        }
     }
 }
 

@@ -9,8 +9,8 @@ use ps3::spu::DmaBuf;
 use pumpkin_util::ps3_metrics::{PlacementProbe, PlacementProfile};
 use pumpkin_world::chunk::palette::spe::PACK_INDEXED;
 use pumpkin_world::generation::noise::spe::{
-    PLACE_BLOCKS, PROFILE_PLACEMENT, SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE,
-    SCAN_SURFACE,
+    PLACE_BLOCKS, PROFILE_PLACEMENT, RANK_AQUIFER, RANK_TESTED, RANK_USED, SAMPLE_CAVES,
+    SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
 use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
@@ -23,6 +23,7 @@ const _: () = assert!(NOISE_CODE.len() <= 0x1000 && BLOCK_CODE.len() <= 0x1000);
 pub struct Kernels {
     pub noise: bool,
     pub blocks: bool,
+    pub aquifer: bool,
     pub surface: bool,
     pub caves: bool,
     pub profile: bool,
@@ -63,6 +64,9 @@ impl Kernels {
             worker.start(BLOCK_CODE, verify);
             if worker.active {
                 let _ = PLACE_BLOCKS.set(blocks::place);
+                if self.aquifer {
+                    let _ = RANK_AQUIFER.set(blocks::can_rank);
+                }
                 if self.surface {
                     let _ = SCAN_SURFACE.set(blocks::scan);
                 }
@@ -217,12 +221,18 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
     } else {
         // A timely reply can still arrive after the PPU computed some planes.
         let share = |t: &Totals| (t.used * 100).checked_div(t.sent).unwrap_or_default();
-        let _ = writeln!(
-            text,
-            "SPE  samples used/sent | limit {}% caves {}%",
-            share(&noise),
-            share(&caves)
-        );
+        if RANK_AQUIFER.get().is_some() {
+            use std::sync::atomic::Ordering;
+            let _ = write!(
+                text,
+                "SPE  aquifer {} used {} chk",
+                RANK_USED.load(Ordering::Relaxed),
+                RANK_TESTED.load(Ordering::Relaxed)
+            );
+        } else {
+            text.push_str("SPE  samples used/sent");
+        }
+        let _ = writeln!(text, " | limit {}% caves {}%", share(&noise), share(&caves));
     }
     let _ = writeln!(
         text,

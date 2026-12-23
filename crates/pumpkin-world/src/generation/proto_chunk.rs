@@ -21,7 +21,11 @@ use pumpkin_util::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
-use super::noise::spe::{self, Decisions};
+use super::noise::{
+    BlockStateSampler,
+    aquifer_sampler::AquiferSampler,
+    spe::{self, Decisions},
+};
 use super::{
     GlobalRandomConfig, biome_coords,
     blender::{Blender, BlenderImpl},
@@ -49,17 +53,19 @@ use crate::generation::noise::perlin::DoublePerlinNoiseSampler;
 use crate::generation::noise::router::{
     chunk_noise_router::ChunkVeinRouter,
     density_volume::{DensityBuffer, DensityVolume},
-    surface_height_sampler::SurfaceHeightSamplerBuilderOptions,
 };
 use crate::generation::noise::{CHUNK_DIM, ChunkNoiseGenerator, LAVA_BLOCK, WATER_BLOCK};
 use crate::generation::section_coords::section_to_block;
 use crate::generation::structure::height_sampler::NoiseHeightSampler;
 use crate::generation::structure::lazily_generate_structure;
-use crate::generation::structure::placement::should_generate_structure;
+use crate::generation::structure::placement::{
+    passes_placement_filters, should_generate_structure,
+};
 use crate::generation::structure::structures::{
     HeightSampler, StructureGeneratorContext, StructureInstance, StructurePiecesCollector,
     create_chunk_random,
 };
+#[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
 use crate::generation::surface::rule::try_apply_material_rule;
 use crate::lighting::engine::{BlockLightProvider, SkyLightProvider, proto_light};
 use crate::lighting::section_flags::SectionMask;
@@ -401,6 +407,8 @@ impl VanillaFeatureCheckpoint {
 }
 
 pub struct TerrainCache {
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(crate) heights: super::noise::router::surface_height_sampler::HeightCache,
     pub terrain_builder: SurfaceTerrainBuilder,
     pub surface_noise: DoublePerlinNoiseSampler,
     pub secondary_noise: DoublePerlinNoiseSampler,
@@ -424,6 +432,8 @@ impl TerrainCache {
             &DoublePerlinNoiseParameters::SURFACE_SECONDARY,
         );
         Self {
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            heights: super::noise::router::surface_height_sampler::HeightCache::new(),
             terrain_builder,
             surface_noise,
             secondary_noise,
@@ -1450,14 +1460,8 @@ impl ProtoChunk {
             affected_box,
         );
 
-        let surface_config = SurfaceHeightSamplerBuilderOptions::new(
-            generation_shape.min_y as i32,
-            generation_shape.max_y() as i32,
-            generation_shape.vertical_cell_block_count() as usize,
-        );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
-            &generator.base_router.surface_estimator,
-            &surface_config,
+        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::for_generator(
+            generator,
             std::mem::take(&mut self.surface_height_cache),
         );
         self.populate_noise(
@@ -1478,15 +1482,8 @@ impl ProtoChunk {
         surface_biomes: &SurfaceBiomeNeighborhood,
     ) {
         debug_assert_eq!(self.stage, StagedChunkEnum::Noise);
-        let generation_shape = &generator.settings.shape;
-        let surface_config = SurfaceHeightSamplerBuilderOptions::new(
-            generation_shape.min_y as i32,
-            generation_shape.max_y() as i32,
-            generation_shape.vertical_cell_block_count() as usize,
-        );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
-            &generator.base_router.surface_estimator,
-            &surface_config,
+        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::for_generator(
+            generator,
             std::mem::take(&mut self.surface_height_cache),
         );
 
@@ -1598,11 +1595,29 @@ impl ProtoChunk {
                     for y in (0..volume.size_y).rev() {
                         let block_y = volume.block_y(y);
                         let index = volume.index_unchecked(x, y, z);
-                        let mut sample = || {
+                        let pos = Vector3::new(block_x, block_y, block_z);
+                        let mut sample = |#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                                          order: Option<[usize; 4]>| {
+                            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                            if order.is_some()
+                                && let [BlockStateSampler::Aquifer(AquiferSampler::Aquifer(aquifer))] =
+                                    &mut *sampler.state_sampler.samplers
+                            {
+                                return aquifer
+                                    .apply_with_order(
+                                        &mut sampler.router,
+                                        &pos,
+                                        surface_height_estimate_sampler,
+                                        densities.density[index],
+                                        order,
+                                    )
+                                    .0
+                                    .unwrap_or(generator.default_block);
+                            }
                             sampler
                                 .sample_block_state(
                                     ore_random_deriver,
-                                    &Vector3::new(block_x, block_y, block_z),
+                                    &pos,
                                     densities.density[index],
                                     densities.vein_sample(index).as_ref(),
                                     surface_height_estimate_sampler,
@@ -1613,7 +1628,7 @@ impl ProtoChunk {
                         let block_state = if let Some(band) = decisions.as_deref_mut() {
                             band.select(index, generator.default_block, sample)
                         } else {
-                            sample()
+                            sample(None)
                         };
                         #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
                         let block_state = sample();
@@ -1794,6 +1809,17 @@ impl ProtoChunk {
             .get()
             .and_then(|sample| sample(&terrain_cache.surface_noise, start_x, start_z));
 
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        let rules = {
+            let mut rules = Vec::new();
+            super::surface::rule::PreparedRule::collect(
+                generator.surface_rule,
+                surface_biomes,
+                &mut rules,
+            );
+            rules
+        };
+
         let mut strip = |chunk: &mut Self,
                          local_x: i32,
                          #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
@@ -1903,6 +1929,11 @@ impl ProtoChunk {
                     };
                     context.init_vertical(stone_depth_above, stone_depth_below, y, fluid_height);
 
+                    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                    let new_state = rules.iter().find_map(|rule| {
+                        rule.apply(chunk, &mut context, surface_height_estimate_sampler)
+                    });
+                    #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
                     let new_state = try_apply_material_rule(
                         generator.surface_rule,
                         chunk,
@@ -2376,7 +2407,7 @@ impl ProtoChunk {
 
             candidate_chunks.clear();
 
-            match &set.placement.placement_type {
+            let check_placement = match &set.placement.placement_type {
                 StructurePlacementType::RandomSpread(spread) => {
                     let min_rx = pumpkin_util::math::floor_div(chunk_x - 8, spread.spacing);
                     let max_rx = pumpkin_util::math::floor_div(chunk_x + 8, spread.spacing);
@@ -2398,6 +2429,8 @@ impl ProtoChunk {
                             }
                         }
                     }
+                    // Each candidate is already the selected start for its region.
+                    passes_placement_filters
                 }
                 StructurePlacementType::ConcentricRings(placement) => {
                     global_cache.collect_strongholds_in_range(
@@ -2408,11 +2441,12 @@ impl ProtoChunk {
                         8,
                         &mut candidate_chunks,
                     );
+                    should_generate_structure
                 }
-            }
+            };
 
             for &(candidate_chunk_x, candidate_chunk_z) in &candidate_chunks {
-                if !should_generate_structure(
+                if !check_placement(
                     &set.placement,
                     calculator,
                     candidate_chunk_x,
@@ -2422,15 +2456,17 @@ impl ProtoChunk {
                     continue;
                 }
 
+                let ordered;
                 let entries = if set.structures.len() == 1 {
-                    set.structures.to_vec()
+                    set.structures
                 } else {
-                    Self::weighted_structure_order(
+                    ordered = Self::weighted_structure_order(
                         set.structures,
                         random_config.seed,
                         candidate_chunk_x,
                         candidate_chunk_z,
-                    )
+                    );
+                    &ordered
                 };
 
                 for entry in entries {

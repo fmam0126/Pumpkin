@@ -1,9 +1,10 @@
-use pumpkin_data::{Mirror, Rotation};
+use pumpkin_data::{Mirror, Rotation, structure_metadata::StaticStructureMetadataList};
 
 use crate::generation::structure::{
     piece::StructurePieceType,
     structures::{HeightSampler, StructureGeneratorContext, StructurePiece, StructurePosition},
 };
+use pumpkin_util::BlockDirection;
 use pumpkin_util::math::block_box::BlockBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -14,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::jigsaw::{
-    JigsawBlock, JigsawJointType, JigsawJunction, JigsawProjection, PoolElementStructurePiece,
-    TemplatePool,
+    JigsawBlock, JigsawJointType, JigsawJunction, JigsawProjection, PoolElementKind,
+    PoolElementStructurePiece, TemplatePool, shuffle,
 };
 
 pub struct JigsawPlacement;
@@ -300,6 +301,7 @@ impl Placer {
 
         let source_jigsaws =
             source_element.get_shuffled_jigsaw_blocks(source_box_position, source_rotation, random);
+        let mut connectors = Vec::new();
 
         'source_jigsaws: for source_jigsaw in source_jigsaws {
             let source_direction = source_jigsaw.facing;
@@ -342,10 +344,11 @@ impl Placer {
                 context_free.clone()
             };
 
-            let mut target_pieces = Vec::new();
-            if depth != self.max_depth {
-                target_pieces.extend(target_pool.get_shuffled_elements(random));
-            }
+            let mut target_pieces = if depth == self.max_depth {
+                Vec::new()
+            } else {
+                target_pool.get_shuffled_elements(random)
+            };
             if let Some(fb) = &fallback_pool {
                 target_pieces.extend(fb.get_shuffled_elements(random));
             }
@@ -358,22 +361,38 @@ impl Placer {
                 }
 
                 let mut rotations = Rotation::values();
-                for i in (1..4).rev() {
-                    let j = random.next_bounded_i32(i as i32 + 1) as usize;
-                    rotations.swap(i, j);
-                }
+                shuffle(&mut rotations, random);
 
                 for target_rotation in rotations {
-                    let target_jigsaws = target_element.get_shuffled_jigsaw_blocks(
-                        BlockPos::ZERO,
-                        target_rotation,
-                        random,
-                    );
-                    let hack_box = target_element.get_bounding_box(BlockPos::ZERO, target_rotation);
-                    let hack_box_y_span = hack_box.max.y - hack_box.min.y + 1;
+                    connectors.clear();
+                    let target_jigsaws = if !do_expansion_hack
+                        && let PoolElementKind::Single { template, .. } = &target_element.kind
+                        && let Some(meta) = StaticStructureMetadataList::get(template)
+                    {
+                        // Shuffle every connector before filtering to preserve the RNG stream.
+                        // Only expansion needs owned blocks with the child pool names.
+                        connectors.extend(meta.jigsaws.iter());
+                        shuffle(&mut connectors, random);
+                        connectors.retain(|c| source_jigsaw.target == c.name);
+                        if connectors.is_empty() {
+                            continue;
+                        }
+                        connectors.sort_by_key(|c| std::cmp::Reverse(c.selection_priority));
+                        Vec::new()
+                    } else {
+                        target_element.get_shuffled_jigsaw_blocks(
+                            BlockPos::ZERO,
+                            target_rotation,
+                            random,
+                        )
+                    };
 
                     let mut expand_to = 0;
-                    if do_expansion_hack && hack_box_y_span <= 16 {
+                    let hack_box = do_expansion_hack
+                        .then(|| target_element.get_bounding_box(BlockPos::ZERO, target_rotation));
+                    if let Some(hack_box) = hack_box
+                        && hack_box.max.y - hack_box.min.y < 16
+                    {
                         for target_jigsaw_x in &target_jigsaws {
                             let target_jigsaw_relative = target_jigsaw_x.pos.add(
                                 target_jigsaw_x.facing.to_vector().x,
@@ -405,9 +424,20 @@ impl Placer {
                         }
                     }
 
-                    for target_jigsaw in target_jigsaws {
-                        if can_attach(&source_jigsaw, &target_jigsaw) {
-                            let target_jigsaw_local_pos = target_jigsaw.pos;
+                    let owned = target_jigsaws
+                        .iter()
+                        .map(|j| (j.name.as_str(), j.facing, j.up, j.pos));
+                    let borrowed = connectors.iter().map(|j| {
+                        let [x, y, z] = j.pos;
+                        (
+                            j.name,
+                            rotate_direction(j.facing, target_rotation),
+                            rotate_direction(j.up, target_rotation),
+                            BlockPos(rotate_pos(Vector3::new(x, y, z), target_rotation)),
+                        )
+                    });
+                    for (name, facing, up, target_jigsaw_local_pos) in owned.chain(borrowed) {
+                        if can_attach(&source_jigsaw, name, facing, up) {
                             let raw_target_box_pos = BlockPos::new(
                                 target_jigsaw_pos.0.x - target_jigsaw_local_pos.0.x,
                                 target_jigsaw_pos.0.y - target_jigsaw_local_pos.0.y,
@@ -794,11 +824,7 @@ pub fn rotated_box(origin: BlockPos, size: Vector3<i32>, rotation: Rotation) -> 
 }
 
 #[must_use]
-pub const fn rotate_direction(
-    dir: pumpkin_util::BlockDirection,
-    rotation: Rotation,
-) -> pumpkin_util::BlockDirection {
-    use pumpkin_util::BlockDirection;
+pub const fn rotate_direction(dir: BlockDirection, rotation: Rotation) -> BlockDirection {
     match rotation {
         Rotation::None => dir,
         Rotation::Clockwise90 => match dir {
@@ -825,15 +851,13 @@ pub const fn rotate_direction(
     }
 }
 
-fn can_attach(source: &JigsawBlock, target: &JigsawBlock) -> bool {
-    if source.target != target.name {
-        return false;
-    }
-    if source.facing.opposite() != target.facing {
-        return false;
-    }
-    if source.joint == JigsawJointType::Aligned && source.up != target.up {
-        return false;
-    }
-    true
+fn can_attach(
+    source: &JigsawBlock,
+    name: &str,
+    facing: BlockDirection,
+    up: BlockDirection,
+) -> bool {
+    source.target == name
+        && source.facing.opposite() == facing
+        && (source.joint != JigsawJointType::Aligned || source.up == up)
 }

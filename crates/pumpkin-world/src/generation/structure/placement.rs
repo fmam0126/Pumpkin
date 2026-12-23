@@ -612,7 +612,18 @@ pub fn should_generate_structure(
         chunk_z,
         placement.salt,
         global_cache,
-    ) && apply_frequency_reduction(
+    ) && passes_placement_filters(placement, calculator, chunk_x, chunk_z, global_cache)
+}
+
+/// Check frequency and exclusions for a chunk already selected by its placement.
+pub(crate) fn passes_placement_filters(
+    placement: &StructurePlacement,
+    calculator: &StructurePlacementCalculator,
+    chunk_x: i32,
+    chunk_z: i32,
+    global_cache: &GlobalStructureCache,
+) -> bool {
+    apply_frequency_reduction(
         placement.frequency_reduction_method,
         calculator.seed,
         chunk_x,

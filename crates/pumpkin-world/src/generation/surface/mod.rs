@@ -67,8 +67,15 @@ pub struct MaterialRuleContext<'a> {
     /// Building one is expensive and only depends on `random_deriver`, so they are
     /// reused for the lifetime of the context. Surface rules reference very few
     /// distinct noises, so a linear scan beats hashing here.
-    noise_threshold_samplers: Vec<(usize, DoublePerlinNoiseSampler)>,
+    noise_threshold_samplers: Vec<ThresholdSampler>,
     pub vein_context: Option<&'a mut VeinContext<'a>>,
+}
+
+struct ThresholdSampler {
+    id: usize,
+    noise: DoublePerlinNoiseSampler,
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    last: Option<(i32, i32, f32)>,
 }
 
 pub struct VeinContext<'a> {
@@ -480,7 +487,7 @@ pub fn test_noise_threshold(
     let cached = context
         .noise_threshold_samplers
         .iter()
-        .position(|(id, _)| *id == condition.noise.id);
+        .position(|entry| entry.id == condition.noise.id);
     let index = cached.unwrap_or_else(|| {
         let sampler = DoublePerlinNoiseBuilder::get_noise_sampler(
             context.random_deriver,
@@ -488,16 +495,30 @@ pub fn test_noise_threshold(
             context.world_seed,
             &condition.noise,
         );
-        context
-            .noise_threshold_samplers
-            .push((condition.noise.id, sampler));
+        context.noise_threshold_samplers.push(ThresholdSampler {
+            id: condition.noise.id,
+            noise: sampler,
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            last: None,
+        });
         context.noise_threshold_samplers.len() - 1
     });
-    let value = f64::from(context.noise_threshold_samplers[index].1.sample(
-        context.block_pos_x as f64,
-        0.0,
-        context.block_pos_z as f64,
-    ));
+    let entry = &mut context.noise_threshold_samplers[index];
+    let (x, z) = (context.block_pos_x, context.block_pos_z);
+    let sample = || entry.noise.sample(f64::from(x), 0.0, f64::from(z));
+    // The same noise can be tested against several thresholds in one column.
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    let value = match entry.last {
+        Some((last_x, last_z, value)) if (last_x, last_z) == (x, z) => value,
+        _ => {
+            let value = sample();
+            entry.last = Some((x, z, value));
+            value
+        }
+    };
+    #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+    let value = sample();
+    let value = f64::from(value);
     value >= condition.min_threshold && value <= condition.max_threshold
 }
 

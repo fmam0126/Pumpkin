@@ -1,5 +1,5 @@
-//! Select default solid and guaranteed air IDs. Aquifer candidates are
-//! marked for the original PPU sampler. The DMA buffer is reused in place.
+//! Select guaranteed solid and air IDs, optionally ranking nearby aquifer
+//! points for the PPU. The DMA buffer is reused in place.
 use crate::{
     layout::WIDTH,
     terrain_layout::{
@@ -24,8 +24,6 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let job = a.create_label();
     let stop = a.create_label();
     let get = a.create_label();
-    let column = a.create_label();
-    let row = a.create_label();
     let put = a.create_label();
     let indices = a.create_label();
     let scan = a.create_label();
@@ -66,22 +64,36 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .brnz(r14, get);
     a.mfc_wait_tag(r1, r15);
 
+    let no_grid = a.create_label();
+    // Use a separate page beyond the largest density band. The opacity table stays resident.
+    const GRID: usize = 0x28000;
+    const _: () = assert!(DATA + CELLS * 4 <= GRID && GRID + 16384 <= STATES);
+    // Byte offset and size in main memory, then Z and X strides in local storage.
+    a.lqd(r40, r6, 48).brz(r40, no_grid);
+    a.ila(r41, GRID as u32).a(r42, r4, r40).rotqbyi(r43, r40, 4);
+    a.mfc_dma(r41, r0, r42, r43, r0, r2);
+    // Keep all five strides and pointers live across the column loop.
+    a.rotqbyi(r43, r40, 8)
+        .rotqbyi(r44, r40, 12)
+        .a(r45, r43, r44);
+    a.mov(r46, r41).ila(r47, (GRID + COLUMNS * 16) as u32);
+    a.lqd(r48, r6, 80).a(r48, r48, r41).lqd(r49, r6, 64);
+    a.li32(r50, 0x00010203)
+        .li32(r51, 0x04050607)
+        .li32(r52, 0x08090a0b);
+    a.ilhu(r53, 1);
+    a.mfc_wait_tag(r1, r15);
+    a.bind_label(no_grid);
     a.lqd(r24, r6, 0).lqd(r25, r6, 16).lqd(r26, r6, 32);
     a.mov(r12, r7).il(r16, COLUMNS as i16);
-    a.bind_label(column).mov(r17, r10).mov(r18, r20);
-    a.bind_label(row).lqd(r30, r12, 0);
-    // Signed word comparison implements density > 0 for both signs of
-    // zero and subnormals. Return non-finite samples to the PPU.
-    a.cgti(r31, r30, 0).andc(r32, r30, r22).clgt(r32, r32, r23);
-    a.cgt(r33, r26, r18).selb(r34, r25, r21, r33);
-    a.selb(r35, r34, r24, r31)
-        .or(r35, r35, r32)
-        .stqd(r35, r12, 0);
-    a.ai(r18, r18, 4)
-        .ai(r12, r12, 16)
-        .ai(r17, r17, -1)
-        .brnz(r17, row);
-    a.ai(r16, r16, -1).brnz(r16, column);
+    // Select the loop once per band so ordinary placement has no extra per-row branch.
+    let ranked = a.create_label();
+    let send = a.create_label();
+    a.brnz(r40, ranked);
+    place_columns(&mut a, false);
+    a.br(send).bind_label(ranked);
+    place_columns(&mut a, true);
+    a.bind_label(send);
 
     a.mov(r12, r7).mov(r13, r5).il(r14, TRANSFERS as i16).sync();
     a.bind_label(put).mfc_dma(r12, r0, r13, r11, r0, r3);
@@ -290,4 +302,89 @@ fn surface(a: &mut SpuAsm) {
         .sync()
         .mfc_dma(r7, r0, r5, r11, r0, r3)
         .mfc_dma(r14, r0, r13, r11, r0, r3);
+}
+
+fn place_columns(a: &mut SpuAsm, ranked: bool) {
+    let column = a.create_label();
+    let row = a.create_label();
+    a.bind_label(column).mov(r17, r10).mov(r18, r20);
+    if ranked {
+        a.lqd(r54, r46, 0).ai(r46, r46, 16);
+        a.shufb(r55, r54, r54, r50).shufb(r56, r54, r54, r51);
+        a.rotqbyi(r57, r54, 8).a(r57, r57, r48);
+    }
+    a.bind_label(row).lqd(r30, r12, 0);
+    // Signed word comparison implements density > 0 for both signs of
+    // zero and subnormals. Return non-finite samples to the PPU.
+    a.cgti(r31, r30, 0).andc(r32, r30, r22).clgt(r32, r32, r23);
+    a.cgt(r33, r26, r18).selb(r34, r25, r21, r33);
+    a.selb(r35, r34, r24, r31).or(r35, r35, r32);
+    if ranked {
+        rank_fluid(a);
+    }
+    a.stqd(r35, r12, 0);
+    a.ai(r18, r18, 4)
+        .ai(r12, r12, 16)
+        .ai(r17, r17, -1)
+        .brnz(r17, row);
+    a.ai(r16, r16, -1).brnz(r16, column);
+}
+
+fn rank_fluid(a: &mut SpuAsm) {
+    let skip = a.create_label();
+    let layer = a.create_label();
+    // Skip quads containing only definite stone or air.
+    a.ceqi(r58, r35, -1).andc(r58, r58, r32);
+    a.rotqbyi(r59, r58, 4)
+        .or(r59, r59, r58)
+        .rotqbyi(r60, r59, 8)
+        .or(r60, r60, r59)
+        .brz(r60, skip);
+    // Accept only lanes using the first Y lane's layer. Others keep the PPU sentinel.
+    a.shli(r60, r18, 2)
+        .lqx(r61, r47, r60)
+        .ceqi(r62, r61, -1)
+        .brnz(r62, skip)
+        .shufb(r62, r61, r61, r50)
+        .ceq(r63, r61, r62)
+        .and(r58, r58, r63);
+    a.a(r64, r57, r61).ai(r64, r64, 32).a(r65, r49, r18);
+    a.il(r66, 3).il(r67, 0);
+    for r in [r70, r71, r72, r73] {
+        a.ilhu(r, 0x7fff);
+    }
+    a.bind_label(layer);
+    // Match random_positions_for_pos from the top layer down. A 4-bit index
+    // below the distance preserves the original stable order for equal distances.
+    for offset in [r45, r44, r43, r0] {
+        a.lqx(r74, r64, offset);
+        a.shufb(r75, r74, r74, r50)
+            .shufb(r76, r74, r74, r51)
+            .shufb(r77, r74, r74, r52);
+        a.sf(r75, r55, r75).sf(r76, r65, r76).sf(r77, r56, r77);
+        a.mpy(r78, r75, r75)
+            .mpya(r78, r76, r76, r78)
+            .mpya(r78, r77, r77, r78);
+        a.shli(r78, r78, 4).or(r78, r78, r67).ai(r67, r67, 1);
+        // Insert into the four smallest keys, carrying each displaced key forward.
+        let (mut x, mut y) = (r78, r79);
+        for (idx, c) in [r70, r71, r72, r73].into_iter().enumerate() {
+            a.cgt(r80, c, x);
+            if idx != 3 {
+                a.selb(y, x, c, r80);
+            }
+            a.selb(c, c, x, r80);
+            std::mem::swap(&mut x, &mut y);
+        }
+    }
+    a.ai(r64, r64, -16).ai(r66, r66, -1).brnz(r66, layer);
+    // High halfword 1 marks an order. The low four nibbles select sample points.
+    a.mov(r78, r53);
+    for (i, c) in [r70, r71, r72, r73].into_iter().enumerate() {
+        a.andi(r79, c, 15)
+            .shli(r79, r79, (i * 4) as i8)
+            .or(r78, r78, r79);
+    }
+    a.selb(r35, r35, r78, r58);
+    a.bind_label(skip);
 }

@@ -11,7 +11,7 @@ use pumpkin_util::HeightMap;
 use pumpkin_util::math::block_box::BlockBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_util::random::{RandomDeriverImpl, RandomImpl};
+use pumpkin_util::random::{RandomDeriverImpl, RandomGenerator, RandomImpl};
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 
@@ -440,10 +440,7 @@ impl PoolElementKind {
                     return Vec::new();
                 };
 
-                for i in (1..jigsaws.len()).rev() {
-                    let j = random.next_bounded_i32(i as i32 + 1) as usize;
-                    jigsaws.swap(i, j);
-                }
+                shuffle(&mut jigsaws, random);
                 jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
                 for jigsaw in &mut jigsaws {
                     let rotated_pos = super::jigsaw_placement::rotate_pos(jigsaw.pos.0, rotation);
@@ -640,18 +637,18 @@ impl TemplatePool {
             std::sync::LazyLock::new(dashmap::DashMap::new);
 
         let canonical_id = if id.contains(':') {
-            id.to_string()
+            std::borrow::Cow::Borrowed(id)
         } else {
-            format!("minecraft:{id}")
+            std::borrow::Cow::Owned(format!("minecraft:{id}"))
         };
 
         // 1. Dynamic datapack pools take precedence (allows overriding vanilla pools)
-        if let Some(pool) = DYNAMIC_POOLS.get(&canonical_id) {
+        if let Some(pool) = DYNAMIC_POOLS.get(canonical_id.as_ref()) {
             return Some(Arc::clone(&pool));
         }
 
         // 2. Previously cached pools
-        if let Some(pool) = CACHE.get(&canonical_id) {
+        if let Some(pool) = CACHE.get(canonical_id.as_ref()) {
             return Some(Arc::clone(&pool));
         }
 
@@ -663,14 +660,14 @@ impl TemplatePool {
                 elements: Vec::new(),
                 max_size: OnceLock::new(),
             });
-            CACHE.insert(canonical_id, Arc::clone(&pool));
+            CACHE.insert(canonical_id.into_owned(), Arc::clone(&pool));
             return Some(pool);
         }
 
         // 4. Static codegen template pools from pumpkin-data
         if let Some(static_pool) = pumpkin_data::template_pool::get_template_pool(&canonical_id) {
             let pool = Arc::new(Self::from_static(static_pool));
-            CACHE.insert(canonical_id, Arc::clone(&pool));
+            CACHE.insert(canonical_id.into_owned(), Arc::clone(&pool));
             return Some(pool);
         }
 
@@ -687,11 +684,15 @@ impl TemplatePool {
             .iter()
             .flat_map(|element| std::iter::repeat_n(Arc::clone(element), element.weight as usize))
             .collect::<Vec<_>>();
-        for index in (1..elements.len()).rev() {
-            let other = random.next_bounded_i32(index as i32 + 1) as usize;
-            elements.swap(index, other);
-        }
+        shuffle(&mut elements, random);
         elements
+    }
+}
+
+pub(super) fn shuffle<T>(items: &mut [T], random: &mut RandomGenerator) {
+    for i in (1..items.len()).rev() {
+        let j = random.next_bounded_i32(i as i32 + 1) as usize;
+        items.swap(i, j);
     }
 }
 

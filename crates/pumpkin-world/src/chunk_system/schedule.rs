@@ -28,10 +28,40 @@ use tracing::{debug, error, info, trace, warn};
 /// changes arrive per ticket change, so this batches them to one tick.
 const DEPENDENCY_GC_INTERVAL: Duration = Duration::from_millis(50);
 
+#[derive(Default)]
+pub(crate) struct QueueFocus {
+    urgent: Vec<ChunkPos>,
+    #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+    center: Option<ChunkPos>,
+}
+
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+impl QueueFocus {
+    pub(crate) fn update_center(&mut self, levels: &ChunkLevel) {
+        // Avoid favoring an arbitrary player when several tickets are equally strong.
+        let strongest = levels.values().min();
+        let mut centers = levels.iter().filter(|(_, level)| Some(*level) == strongest);
+        self.center = centers
+            .next()
+            .map(|(&pos, _)| pos)
+            .filter(|_| centers.next().is_none());
+    }
+
+    fn distance_squared(&self, pos: ChunkPos) -> u32 {
+        self.center.map_or(0, |center| {
+            let dx = pos.x.abs_diff(center.x);
+            let dz = pos.y.abs_diff(center.y);
+            dx.saturating_mul(dx).saturating_add(dz.saturating_mul(dz))
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
     eff_level: i8,
     rev_stage: u8,
+    #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+    distance_squared: u32,
     x: i32,
     z: i32,
 }
@@ -70,7 +100,7 @@ pub struct GenerationSchedule {
     graph: DAG,
 
     last_level: ChunkLevel,
-    last_high_priority: Vec<ChunkPos>,
+    focus: QueueFocus,
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
@@ -176,7 +206,7 @@ impl GenerationSchedule {
                     queue: BinaryHeap::new(),
                     graph: DAG::default(),
                     last_level: ChunkLevel::default(),
-                    last_high_priority: Vec::new(),
+                    focus: QueueFocus::default(),
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
@@ -241,7 +271,7 @@ impl GenerationSchedule {
 
     pub(crate) fn calc_priority(
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        focus: &QueueFocus,
         pos: ChunkPos,
         stage: StagedChunkEnum,
     ) -> TaskPriority {
@@ -257,7 +287,19 @@ impl GenerationSchedule {
             | StagedChunkEnum::StructureStart => 4,
             StagedChunkEnum::Biomes | StagedChunkEnum::Empty | StagedChunkEnum::None => 5,
         };
-        let rev_stage = u8::MAX - (stage as u8);
+        let priority = |eff_level| TaskPriority {
+            eff_level,
+            rev_stage: u8::MAX - (stage as u8),
+            #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+            // Earlier stages can decorate neighboring chunks. Keep their tie order intact.
+            distance_squared: if stage == StagedChunkEnum::Full {
+                focus.distance_squared(pos)
+            } else {
+                0
+            },
+            x: pos.x,
+            z: pos.y,
+        };
         let base_level = *last_level.get(&pos).unwrap_or(&ChunkLoading::MAX_LEVEL);
         if base_level == ChunkLoading::MAX_LEVEL {
             let is_outer_dep = matches!(stage, StagedChunkEnum::Empty | StagedChunkEnum::Biomes)
@@ -268,37 +310,22 @@ impl GenerationSchedule {
             } else {
                 127
             };
-            return TaskPriority {
-                eff_level,
-                rev_stage,
-                x: pos.x,
-                z: pos.y,
-            };
+            return priority(eff_level);
         }
         let eff_level = base_level.saturating_sub(stage_radius);
-        if !last_high_priority.is_empty() {
-            for i in last_high_priority {
-                let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
-                if dst <= StagedChunkEnum::FULL_RADIUS
-                    && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
-                {
-                    return TaskPriority {
-                        eff_level: eff_level
-                            .saturating_sub(100)
-                            .saturating_add((dst as i8).saturating_sub(stage_radius).max(0)),
-                        rev_stage,
-                        x: pos.x,
-                        z: pos.y,
-                    };
-                }
+        for i in &focus.urgent {
+            let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
+            if dst <= StagedChunkEnum::FULL_RADIUS
+                && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
+            {
+                return priority(
+                    eff_level
+                        .saturating_sub(100)
+                        .saturating_add((dst as i8).saturating_sub(stage_radius).max(0)),
+                );
             }
         }
-        TaskPriority {
-            eff_level,
-            rev_stage,
-            x: pos.x,
-            z: pos.y,
-        }
+        priority(eff_level)
     }
 
     fn sort_queue(&mut self) {
@@ -307,13 +334,13 @@ impl GenerationSchedule {
         }
         let graph = &self.graph;
         let last_level = &self.last_level;
-        let last_high_priority = &self.last_high_priority;
+        let focus = &self.focus;
         let tasks: Vec<_> = self
             .queue
             .drain()
             .filter_map(|mut i| {
                 let node = graph.nodes.get(i.1)?;
-                i.0 = Self::calc_priority(last_level, last_high_priority, node.pos, node.stage);
+                i.0 = Self::calc_priority(last_level, focus, node.pos, node.stage);
                 Some(i)
             })
             .collect();
@@ -326,7 +353,7 @@ impl GenerationSchedule {
         queue: &mut BinaryHeap<TaskHeapNode>,
         chunk_map: &HashMap<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        focus: &QueueFocus,
         waiting_for_chunks: &HashSetType<NodeKey>,
         blocked_stages: &HashMapType<NodeKey, BlockedStage>,
     ) -> usize {
@@ -382,7 +409,7 @@ impl GenerationSchedule {
                         queue.push(TaskHeapNode(
                             Self::calc_priority(
                                 last_level,
-                                last_high_priority,
+                                focus,
                                 target_node.pos,
                                 target_node.stage,
                             ),
@@ -401,7 +428,7 @@ impl GenerationSchedule {
             {
                 node.in_queue = true;
                 queue.push(TaskHeapNode(
-                    Self::calc_priority(last_level, last_high_priority, pos, stage),
+                    Self::calc_priority(last_level, focus, pos, stage),
                     key,
                 ));
             }
@@ -422,7 +449,7 @@ impl GenerationSchedule {
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        focus: &QueueFocus,
         dependency_task: NodeKey,
         chunk_pos: ChunkPos,
         holder: &mut ChunkHolder,
@@ -503,7 +530,7 @@ impl GenerationSchedule {
                 queue.push(TaskHeapNode(
                     Self::calc_priority(
                         last_level,
-                        last_high_priority,
+                        focus,
                         chunk_pos,
                         StagedChunkEnum::from(start as u8),
                     ),
@@ -596,8 +623,7 @@ impl GenerationSchedule {
                 && !n.in_queue
             {
                 n.in_queue = true;
-                let priority =
-                    Self::calc_priority(&self.last_level, &self.last_high_priority, n.pos, n.stage);
+                let priority = Self::calc_priority(&self.last_level, &self.focus, n.pos, n.stage);
                 self.queue.push(TaskHeapNode(priority, node_key));
             }
         }
@@ -609,7 +635,7 @@ impl GenerationSchedule {
             return false;
         }
         if let Some(high_priority) = new_data.1 {
-            self.last_high_priority = high_priority;
+            self.focus.urgent = high_priority;
             self.queue_dirty = true;
         }
         let Some(new_level) = new_data.0 else {
@@ -622,6 +648,8 @@ impl GenerationSchedule {
                 self.last_level.insert(pos, level);
             }
         }
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        self.focus.update_center(&self.last_level);
         let mut worklist: std::collections::VecDeque<(ChunkPos, StagedChunkEnum, NodeKey)> =
             std::collections::VecDeque::new();
 
@@ -725,7 +753,7 @@ impl GenerationSchedule {
                             &mut self.graph,
                             &mut self.queue,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.focus,
                             task,
                             pos,
                             &mut holder,
@@ -762,12 +790,7 @@ impl GenerationSchedule {
                     if node.in_degree == 0 && !node.in_queue {
                         node.in_queue = true;
                         self.queue.push(TaskHeapNode(
-                            Self::calc_priority(
-                                &self.last_level,
-                                &self.last_high_priority,
-                                pos,
-                                node.stage,
-                            ),
+                            Self::calc_priority(&self.last_level, &self.focus, pos, node.stage),
                             task,
                         ));
                     }
@@ -783,7 +806,7 @@ impl GenerationSchedule {
                 &mut self.graph,
                 &mut self.queue,
                 &self.last_level,
-                &self.last_high_priority,
+                &self.focus,
                 dep_task,
                 pos,
                 &mut holder,
@@ -1150,12 +1173,7 @@ impl GenerationSchedule {
             if node.in_degree == 0 && !node.in_queue {
                 node.in_queue = true;
                 self.queue.push(TaskHeapNode(
-                    Self::calc_priority(
-                        &self.last_level,
-                        &self.last_high_priority,
-                        node.pos,
-                        node.stage,
-                    ),
+                    Self::calc_priority(&self.last_level, &self.focus, node.pos, node.stage),
                     task,
                 ));
             }
@@ -1202,12 +1220,7 @@ impl GenerationSchedule {
                     && !self.blocked_stages.contains_key(&cur.to)
                 {
                     self.queue.push(TaskHeapNode(
-                        Self::calc_priority(
-                            &self.last_level,
-                            &self.last_high_priority,
-                            node.pos,
-                            node.stage,
-                        ),
+                        Self::calc_priority(&self.last_level, &self.focus, node.pos, node.stage),
                         cur.to,
                     ));
                     node.in_queue = true;
@@ -1471,7 +1484,7 @@ impl GenerationSchedule {
                         }
                         let mut priority = Self::calc_priority(
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.focus,
                             pos,
                             StagedChunkEnum::from(1),
                         );
@@ -1931,7 +1944,7 @@ impl GenerationSchedule {
                             &mut self.queue,
                             &self.chunk_map,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.focus,
                             &self.waiting_for_chunks,
                             &self.blocked_stages,
                         )

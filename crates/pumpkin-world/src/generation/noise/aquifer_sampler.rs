@@ -382,11 +382,113 @@ impl WorldAquiferSampler {
         (index < self.packed_positions.len()).then_some(index)
     }
 
-    fn random_positions_for_pos(&self, x: i32, y: i32, z: i32) -> Option<[i64; 12]> {
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(super) fn spe_grid(
+        &self,
+        volume: &pumpkin_util::noise::volume::DensityVolume,
+    ) -> Option<super::spe::AquiferGrid> {
+        let can_rank = super::spe::RANK_AQUIFER.get()?;
+        let top = self.skip_sampling_above_y?;
+        if !can_rank(volume.size_y, self.packed_positions.len()) {
+            return None;
+        }
+        let x_stride = self.size_y * self.size_z;
+        let mut data = Vec::with_capacity(
+            volume.size_x * volume.size_z + volume.size_y / 4 + self.packed_positions.len(),
+        );
+
+        // Local-store addresses are byte offsets from the first point. Each
+        // column needs a 2x2 horizontal neighborhood and three vertical layers.
+        for z in 0..volume.size_z {
+            let z = volume.block_z(z);
+            for x in 0..volume.size_x {
+                let x = volume.block_x(x);
+                let start = self.checked_packed_position_index(
+                    local_xz!(x - 5),
+                    self.start_y,
+                    local_xz!(z - 5),
+                )?;
+                if start + x_stride + 2 * self.size_y > self.packed_positions.len() {
+                    return None;
+                }
+                data.push([x as u32, z as u32, (start * 16) as u32, 0]);
+            }
+        }
+        for y in (0..volume.size_y).step_by(4) {
+            let mut offsets = [0; 4];
+            for (lane, offset) in offsets.iter_mut().enumerate() {
+                let block_y = volume.block_y(y + lane);
+                // The standard fluid sampler depends only on Y. Exclude levels that
+                // return before the PPU reaches the nearest-point search.
+                let level = self.fluid_level_sampler.get_fluid_level(
+                    volume.min_block_x,
+                    block_y,
+                    volume.min_block_z,
+                );
+                if block_y > top || level.get_block(block_y) == &LAVA_BLOCK {
+                    *offset = u32::MAX;
+                    continue;
+                }
+                let low = usize::try_from(local_y!(block_y + 1) - 1 - self.start_y).ok()?;
+                if low + 2 >= self.size_y {
+                    return None;
+                }
+                *offset = (low * 16) as u32;
+            }
+            data.push(offsets);
+        }
+        for &packed in &self.packed_positions {
+            let x = block_pos::unpack_x(packed);
+            let y = block_pos::unpack_y(packed);
+            let z = block_pos::unpack_z(packed);
+            // Refuse wrapped coordinates. SPE multiply uses signed 16-bit deltas.
+            if x.abs_diff(volume.min_block_x) > 64
+                || z.abs_diff(volume.min_block_z) > 64
+                || y < volume.min_block_y - 32
+                || y > volume.max_block_y() + 32
+            {
+                return None;
+            }
+            data.push([x as u32, y as u32, z as u32, 0]);
+        }
+        Some(super::spe::AquiferGrid {
+            data,
+            x_stride: x_stride as u32,
+            z_stride: self.size_y as u32,
+            bottom: volume.min_block_y,
+        })
+    }
+
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(super) fn check_order(&self, pos: &Vector3<i32>, indices: [usize; 4]) -> bool {
+        let Some(columns) = self.neighborhood(pos) else {
+            return false;
+        };
+        let points = self.random_positions_for_pos(columns);
+        let mut keys: [(i32, usize); 12] =
+            std::array::from_fn(|i| (Self::distance_squared(points[i], pos), i));
+        keys.sort_unstable();
+        indices == std::array::from_fn(|i| keys[i].1)
+    }
+
+    #[inline]
+    const fn distance_squared(packed: i64, pos: &Vector3<i32>) -> i32 {
+        let x = block_pos::unpack_x(packed) - pos.x;
+        let y = block_pos::unpack_y(packed) - pos.y;
+        let z = block_pos::unpack_z(packed) - pos.z;
+        x * x + y * y + z * z
+    }
+
+    #[inline]
+    fn neighborhood(&self, pos: &Vector3<i32>) -> Option<[usize; 4]> {
         let sy = self.size_y;
         let syz = self.size_y * self.size_z;
 
-        let i00 = self.checked_packed_position_index(x, y - 1, z)?;
+        let i00 = self.checked_packed_position_index(
+            local_xz!(pos.x - 5),
+            local_y!(pos.y + 1) - 1,
+            local_xz!(pos.z - 5),
+        )?;
         let i01 = i00 + sy;
         let i10 = i00 + syz;
         let i11 = i10 + sy;
@@ -395,9 +497,13 @@ impl WorldAquiferSampler {
             return None;
         }
 
-        let p = &self.packed_positions;
+        Some([i11, i10, i01, i00])
+    }
 
-        Some([
+    #[inline]
+    fn random_positions_for_pos(&self, [i11, i10, i01, i00]: [usize; 4]) -> [i64; 12] {
+        let p = &self.packed_positions;
+        [
             p[i11 + 2],
             p[i10 + 2],
             p[i01 + 2],
@@ -410,7 +516,44 @@ impl WorldAquiferSampler {
             p[i10],
             p[i01],
             p[i00],
-        ])
+        ]
+    }
+
+    #[inline]
+    fn nearest_points(
+        &self,
+        columns: [usize; 4],
+        pos: &Vector3<i32>,
+        order: Option<[usize; 4]>,
+    ) -> [(i64, i32); 4] {
+        if let Some(order) = order {
+            return order.map(|i| {
+                // The SPE returns four indices into the three layers, highest first.
+                let point = self.packed_positions[columns[i % 4] + (2 - i / 4)];
+                (point, Self::distance_squared(point, pos))
+            });
+        }
+
+        let mut nearest = [(0i64, i32::MAX); 4];
+        for packed in self.random_positions_for_pos(columns) {
+            let h = Self::distance_squared(packed, pos);
+            if nearest[3].1 > h {
+                nearest[3] = (packed, h);
+                if nearest[2].1 > h {
+                    nearest[3] = nearest[2];
+                    nearest[2] = (packed, h);
+                }
+                if nearest[1].1 > h {
+                    nearest[2] = nearest[1];
+                    nearest[1] = (packed, h);
+                }
+                if nearest[0].1 > h {
+                    nearest[1] = nearest[0];
+                    nearest[0] = (packed, h);
+                }
+            }
+        }
+        nearest
     }
 
     #[inline]
@@ -643,13 +786,24 @@ impl WorldAquiferSampler {
         default_level.block
     }
 
-    #[expect(clippy::too_many_lines)]
     fn apply_internal(
         &mut self,
         router: &mut ChunkNoiseRouter,
         pos: &Vector3<i32>,
         height_estimator: &mut SurfaceHeightEstimateSampler,
         density: f32,
+    ) -> (Option<&'static BlockState>, bool) {
+        self.apply_with_order(router, pos, height_estimator, density, None)
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(in crate::generation) fn apply_with_order(
+        &mut self,
+        router: &mut ChunkNoiseRouter,
+        pos: &Vector3<i32>,
+        height_estimator: &mut SurfaceHeightEstimateSampler,
+        density: f32,
+        order: Option<[usize; 4]>,
     ) -> (Option<&'static BlockState>, bool) {
         if density > 0.0 {
             return (None, false);
@@ -679,47 +833,10 @@ impl WorldAquiferSampler {
             return (Some(LAVA_BLOCK.default_state), false);
         }
 
-        let scaled_x = local_xz!(sample_x - 5);
-        let scaled_y = local_y!(sample_y + 1);
-        let scaled_z = local_xz!(sample_z - 5);
-
-        let Some(random_positions) = self.random_positions_for_pos(scaled_x, scaled_y, scaled_z)
-        else {
+        let Some(columns) = self.neighborhood(pos) else {
             return (Some(fluid_level.get_block(sample_y).default_state), false);
         };
-
-        let mut nearest = [(0i64, i32::MAX); 4];
-
-        macro_rules! process {
-            ($packed:expr) => {{
-                let packed = $packed;
-                let dx = block_pos::unpack_x(packed) - sample_x;
-                let dy = block_pos::unpack_y(packed) - sample_y;
-                let dz = block_pos::unpack_z(packed) - sample_z;
-                let h = dx * dx + dy * dy + dz * dz;
-
-                if nearest[3].1 > h {
-                    nearest[3] = (packed, h);
-                    if nearest[2].1 > h {
-                        nearest[3] = nearest[2];
-                        nearest[2] = (packed, h);
-                    }
-                    if nearest[1].1 > h {
-                        nearest[2] = nearest[1];
-                        nearest[1] = (packed, h);
-                    }
-                    if nearest[0].1 > h {
-                        nearest[1] = nearest[0];
-                        nearest[0] = (packed, h);
-                    }
-                }
-            }};
-        }
-
-        // Same insertion order as the original array literal; sort behaviour is preserved.
-        for packed in random_positions {
-            process!(packed);
-        }
+        let nearest = self.nearest_points(columns, pos, order);
 
         let fluid_level2 = self.get_water_level(nearest[0].0, router, height_estimator);
         let block_state = fluid_level2.get_block(sample_y);

@@ -10,7 +10,7 @@ fn ensure_dependency_chain_builds_multistage_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
 
@@ -29,7 +29,7 @@ fn ensure_dependency_chain_builds_multistage_chain() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &focus,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -69,7 +69,7 @@ fn ensure_dependency_chain_resumes_partial_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -85,7 +85,7 @@ fn ensure_dependency_chain_resumes_partial_chain() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &focus,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -115,7 +115,7 @@ fn ensure_dependency_chain_does_nothing_if_already_met() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -131,7 +131,7 @@ fn ensure_dependency_chain_does_nothing_if_already_met() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &focus,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -153,7 +153,7 @@ fn ensure_dependency_chain_respects_occupied_lock() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -176,7 +176,7 @@ fn ensure_dependency_chain_respects_occupied_lock() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &focus,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -205,7 +205,7 @@ fn ensure_dependency_chain_early_return_skips_edge() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level = HashMapType::default();
-    let last_high_priority = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let dependency_task = graph
         .nodes
@@ -223,7 +223,7 @@ fn ensure_dependency_chain_early_return_skips_edge() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &focus,
         dependency_task,
         ChunkPos::new(0, 0),
         &mut holder,
@@ -474,29 +474,29 @@ fn center_chunk_pyramid_prioritized_ahead_of_outer_rings() {
             last_level.insert(ChunkPos::new(dx, dz), base_center_level + dist);
         }
     }
-    let high_priority = Vec::new();
+    let focus = schedule::QueueFocus::default();
 
     let center_full = GenerationSchedule::calc_priority(
         &last_level,
-        &high_priority,
+        &focus,
         ChunkPos::new(0, 0),
         StagedChunkEnum::Full,
     );
     let pyramid_edge_empty = GenerationSchedule::calc_priority(
         &last_level,
-        &high_priority,
+        &focus,
         ChunkPos::new(5, 5),
         StagedChunkEnum::Empty,
     );
     let ring1_full = GenerationSchedule::calc_priority(
         &last_level,
-        &high_priority,
+        &focus,
         ChunkPos::new(1, 0),
         StagedChunkEnum::Full,
     );
     let outer_ring_empty = GenerationSchedule::calc_priority(
         &last_level,
-        &high_priority,
+        &focus,
         ChunkPos::new(10, 0),
         StagedChunkEnum::Empty,
     );
@@ -513,5 +513,40 @@ fn center_chunk_pyramid_prioritized_ahead_of_outer_rings() {
     assert!(
         ring1_full < outer_ring_empty,
         "Inner ring Full chunks must not be preempted by outer-ring Empty tasks"
+    );
+}
+
+#[test]
+fn ps3_breaks_only_full_stage_ties_toward_a_single_ticket() {
+    let mut levels = ChunkLevel::default();
+    let mut focus = schedule::QueueFocus::default();
+    let center = ChunkPos::new(-8, -8);
+    let edge = ChunkPos::new(-11, -8);
+    let corner = ChunkPos::new(-11, -11);
+    let level = ChunkLoading::FULL_CHUNK_LEVEL;
+    levels.insert(center, level - 3);
+    levels.insert(edge, level);
+    levels.insert(corner, level);
+
+    let priority = GenerationSchedule::calc_priority;
+    focus.update_center(&levels);
+    let middle = priority(&levels, &focus, edge, StagedChunkEnum::Full);
+    assert!(middle < priority(&levels, &focus, corner, StagedChunkEnum::Full));
+    assert!(priority(&levels, &focus, center, StagedChunkEnum::Full) < middle);
+    for stage in [
+        StagedChunkEnum::Empty,
+        StagedChunkEnum::Noise,
+        StagedChunkEnum::Features,
+        StagedChunkEnum::Lighting,
+        StagedChunkEnum::Spawn,
+    ] {
+        assert!(priority(&levels, &focus, corner, stage) < priority(&levels, &focus, edge, stage));
+    }
+
+    levels.insert(ChunkPos::new(5, 5), level - 3);
+    focus.update_center(&levels);
+    assert!(
+        priority(&levels, &focus, corner, StagedChunkEnum::Full)
+            < priority(&levels, &focus, edge, StagedChunkEnum::Full)
     );
 }

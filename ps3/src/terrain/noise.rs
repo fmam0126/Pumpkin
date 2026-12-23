@@ -66,6 +66,40 @@ fn build_table(table: &mut [u32; PAGE], p: &[u8; PERM]) {
     }
 }
 
+// Adjacent chunks share Y coordinates. Match every input to the axis calculation,
+// including both smear parameters, even after a change of sampler or dimension.
+struct VerticalAxis {
+    key: (i32, i32, usize, [u64; 3]),
+    words: [u32; MAX_Y * 4],
+}
+
+impl VerticalAxis {
+    fn write(
+        &mut self,
+        page: &mut [u32],
+        volume: &DensityVolume,
+        scale: f64,
+        [offset, smear]: [u64; 2],
+        sample: impl Fn(f64) -> (i32, f32, f32),
+    ) {
+        let key = (
+            volume.min_block_y,
+            volume.step_block_y,
+            volume.size_y,
+            [scale.to_bits(), offset, smear],
+        );
+        let values = &mut self.words[..volume.size_y * 4];
+        if self.key != key {
+            for (y, coord) in values.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (floor, relative, alpha) = sample(f64::from(volume.block_y(y)) * scale);
+                axis(coord, floor as u32, relative, alpha);
+            }
+            self.key = key;
+        }
+        page[Y..Y + values.len()].copy_from_slice(values);
+    }
+}
+
 #[repr(C)]
 pub(super) struct Input {
     coordinates: [[u32; PAGE]; OCTAVES],
@@ -75,6 +109,7 @@ pub(super) struct Input {
     keys: [[u8; PERM]; OCTAVES],
     resident: bool,
     flat_keys: [[u8; PERM]; CACHE_PAGES],
+    vertical: Vec<VerticalAxis>,
 }
 
 impl Input {
@@ -85,7 +120,18 @@ impl Input {
         keys: [[0; PERM]; OCTAVES],
         resident: false,
         flat_keys: [[0; PERM]; CACHE_PAGES],
+        vertical: Vec::new(),
     };
+
+    fn reserve_axes(&mut self) {
+        if self.vertical.is_empty() {
+            self.vertical
+                .resize_with(OCTAVES + CACHE_PAGES - SHORT_STACK, || VerticalAxis {
+                    key: (0, 0, 0, [0; 3]),
+                    words: [0; MAX_Y * 4],
+                });
+        }
+    }
 
     fn normal(
         &mut self,
@@ -126,6 +172,7 @@ const _: () = assert!(std::mem::offset_of!(Input, upload) == NOISE_IN * 4);
 
 fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
     let volume = job.volume;
+    input.reserve_axes();
     let mut refresh = !input.resident;
     for (index, layer) in job.stacks[side].layers.iter().enumerate() {
         let page = &mut input.coordinates[index];
@@ -146,11 +193,13 @@ fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
             let perm = table[(floor & 255) as usize];
             axis(&mut page[X + 4 * x..], perm, relative, alpha);
         }
-        for y in 0..volume.size_y {
-            let (floor, relative, alpha) =
-                layer.noise.column_y(f64::from(volume.block_y(y)) * y_scale);
-            axis(&mut page[Y + 4 * y..], floor as u32, relative, alpha);
-        }
+        input.vertical[index].write(
+            page,
+            volume,
+            y_scale,
+            layer.noise.vertical_parameters(),
+            |position| layer.noise.column_y(position),
+        );
         for z in 0..GRID {
             let (floor, relative, alpha) = layer
                 .noise
@@ -374,6 +423,7 @@ fn finish_grid(
 
 fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<u8> {
     let v = job.volume;
+    input.reserve_axes();
     let command = input.normal(
         job.sampler,
         SHORT_STACK + job.first_page,
@@ -383,7 +433,7 @@ fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<
     )?;
     let axes = &mut input.coordinates.as_flattened_mut()[4..];
     let pages = axes.chunks_exact_mut(Y + 4 * v.size_y);
-    for (layer, page) in job.sampler.normal().layers().iter().zip(pages) {
+    for (index, (layer, page)) in job.sampler.normal().layers().iter().zip(pages).enumerate() {
         let n = &layer.noise;
         // Match NoiseStack::add_to_volume: scale the frequency before the position.
         let xz = job.xz_scale * layer.frequency;
@@ -397,10 +447,13 @@ fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<
                 PerlinNoise::axis(f64::from(v.block_z(start + z)) * xz, n.offset_z);
             axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
         }
-        for y in 0..v.size_y {
-            let (k, rel, alpha) = PerlinNoise::axis(f64::from(v.block_y(y)) * vertical, n.offset_y);
-            axis(&mut page[Y + y * 4..], k as u32, rel, alpha);
-        }
+        input.vertical[OCTAVES + job.first_page + index].write(
+            page,
+            v,
+            vertical,
+            [n.offset_y.to_bits(), 0],
+            |position| PerlinNoise::axis(position, n.offset_y),
+        );
     }
     Some(command)
 }

@@ -107,8 +107,8 @@ executable size. The desktop profile is unchanged.
 
 ### Optional SPE terrain experiment
 
-**Pumpkin - Terrain 1.08** (`PMGN32606`) uses `/dev_hdd0/data/PUMPKN108`.
-It can coexist with 01.07 (`PMGN32605`, `PUMPKN107`). Use the trusted LAN
+**Pumpkin - Terrain 1.09** (`PMGN32607`) uses `/dev_hdd0/data/PUMPKN109`.
+It can coexist with 01.08 (`PMGN32606`, `PUMPKN108`). Use the trusted LAN
 setup above. The two titles have separate configuration files and worlds.
 
 ```sh
@@ -116,15 +116,15 @@ python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain-108/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain-108/Pumpkin-Terrain-108.pkg` on custom firmware.
+Open `ps3/dist/terrain-109/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-109/Pumpkin-Terrain-109.pkg` on custom firmware.
 
 1. Launch without a mode file. Join and walk into new terrain. Look for
    **2 workers** for interpolation, **noise 2** and **blocks 1**. Checked
    counts should rise, used counts should stay zero and failures should
    stay zero. A saved area may have no new terrain work.
 2. After a clean verification, quit and let Pumpkin save. Use multiMAN to
-   put the plain text `surface` in `/dev_hdd0/data/PUMPKN108/density-mode.txt`.
+   put the plain text `surface` in `/dev_hdd0/data/PUMPKN109/density-mode.txt`.
    Relaunch and explore new chunks. The **noise**, **caves**, **blocks**
    and **surf** rows should show results in use.
 3. If a worker fails, photograph the counters, quit and change the file to
@@ -134,6 +134,7 @@ Open `ps3/dist/terrain-108/EBOOT.ELF` in RPCS3 or install
 | --- | --- |
 | No file or `verify` | Check every timely reply against the PPU and keep the PPU output |
 | `surface` or `all` | Use the five workers for interpolation, limit and cave noise, block decisions and surface work |
+| `aquifer` | Add nearest-point searches to the block worker in `surface` |
 | `five` | Run the same workload with cave noise on the PPU for comparison |
 | `profile` | Run `surface` with sampled PPU aquifer and block write timings |
 | `0` | Run entirely on the PPU |
@@ -144,20 +145,44 @@ For isolated tests, `1` and `2` enable interpolation alone. `noise` and
 two groups. The older `climate`, `light` and `pack` experiments each require
 their own explicit file value and add only that experiment to `both`.
 
+Use `surface` for normal play after verification. In six matched RPCS3
+trials on seed `1799185496323083368`, the median time to receive 49 fresh
+chunks fell from 5.94 seconds on 1.08 to 5.02 seconds on 1.09. The
+`aquifer` setting took 4.99 seconds but raised the median longest tick
+during login from 66.2 to 85.5 ms. Check these tradeoffs on real hardware.
+
+When one chunk has the strongest ticket, the queue breaks ties between
+equal-priority `Full` tasks by distance to that chunk. Earlier stages and
+ties between equally strong centers keep the existing priorities. Ticket
+levels, simulation and send limits stay the same. As in 1.08, neighboring
+chunks can finish decoration in different orders, so trees and other
+features can vary between fresh worlds with the same seed.
+
+The PPU shares a 32 KiB height cache within each generator, reuses surface
+noise samples within a column and prepares the outer material rules once
+per chunk. Static jigsaw templates shuffle connector references before
+transforming the matching connectors.
+
 Two SPEs interpolate density slabs. Two more sample all five Z planes of
 the low and high 16-octave limit fields while the PPU samples the main
 field. The same workers take independent bands from 19 cave noise fields
 and sample half of each surface grid. Each keeps its own permutation
 tables. Scaled samples of the same field reuse the tables and get fresh
 coordinates. A limit table hit skips a 32 KiB transfer. Cave and surface
-jobs fetch coordinates in 512-byte increments. A two-layer cave grid
+jobs fetch coordinates in 512-byte increments. The PPU caches the vertical
+coordinates for matching grid sizes, offsets, scales and smear parameters
+separately for each worker. A two-layer cave grid
 with 49 samples per column takes 3 KiB per worker.
 
 The fifth SPE selects guaranteed solid or air states and scans alternate
-surface strips for stone depths and fluid heights. The PPU still runs
-the density graph, blends the fields and handles ore, aquifers, surface
-rules and every world write. Unsupported grids and busy workers use the
-ordinary PPU path.
+surface strips for stone depths and fluid heights. In `verify` and
+`aquifer`, it also ranks the 12 nearby aquifer points by squared distance,
+using Pumpkin's original order for ties. It returns the first four indices.
+The PPU checks each index for range and uniqueness before committing a band.
+It checks the order against a scalar sort for the first eligible band and
+for all bands in `verify`. The PPU still runs the density graph, blends
+the fields and handles ore, pressure, fluid choice, surface rules and
+every world write. Unsupported grids and busy workers use the PPU path.
 
 If a noise reply is pending, the PPU computes a plane from the end of the
 band before checking again. Only the untouched prefix can use the reply.
@@ -168,9 +193,10 @@ each task and each new set of permutations on each worker.
 
 The SPE rows are cumulative. **noise** and **caves** count samples,
 **blocks** counts definite choices, and **surf** and **depth** show
-used/checked samples and columns. **samples used/sent** measures how much
+used/checked samples and columns. **aquifer** counts point orders used
+and checked. The **limit** and **caves** percentages measure how much
 of the limit and cave work sent to the SPEs actually supplied terrain
-values. It excludes work kept on the PPU from the start and reads 0%
+values. They exclude work kept on the PPU from the start and read 0%
 during verification. Partial fallback reduces this percentage even when
 **late** stays at zero. The wide display also shows cache hits/uploads.
 The TTY includes separate counters for the older experiments.

@@ -1,13 +1,22 @@
 //! Optional PS3 generation kernels. All callbacks finish on the generation thread.
 
-use super::{BlockStateSampler, ChunkNoiseGenerator, perlin::DoublePerlinNoiseSampler};
+use super::{
+    BlockStateSampler, ChunkNoiseGenerator, aquifer_sampler::AquiferSampler,
+    perlin::DoublePerlinNoiseSampler,
+};
 use crate::generation::proto_chunk::ProtoChunk;
 use pumpkin_data::{Block, BlockState, BlockStateId, chunk::DoublePerlinNoiseParameters as Params};
 use pumpkin_util::noise::{
     perlin::{NoiseStack, SmearedPerlinNoise},
     volume::DensityVolume,
 };
-use std::{ops::Range, sync::OnceLock};
+use std::{
+    ops::Range,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 pub struct LimitFields<'a> {
     pub stacks: [&'a NoiseStack<SmearedPerlinNoise>; 2],
@@ -154,7 +163,52 @@ pub(crate) fn depth_at(
     ))
 }
 
+/// One vector per column, then four Y offsets per vector, then the jittered points.
+pub struct AquiferGrid {
+    pub data: Vec<[u32; 4]>,
+    pub x_stride: u32,
+    pub z_stride: u32,
+    pub bottom: i32,
+}
+
+/// Check worker availability and DMA capacity before constructing a grid.
+pub static RANK_AQUIFER: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+pub static RANK_USED: AtomicU64 = AtomicU64::new(0);
+pub static RANK_TESTED: AtomicU64 = AtomicU64::new(0);
+
+const ORDER_TAG: u32 = 1 << 16;
+
+#[inline]
+fn point_order(word: u32) -> [usize; 4] {
+    std::array::from_fn(|i| ((word >> (i * 4)) & 15) as usize)
+}
+
+fn valid_order(sampler: &ChunkNoiseGenerator<'_>, index: usize, id: u32, check: bool) -> bool {
+    let indices = point_order(id);
+    let seen = indices.iter().fold(0u16, |bits, &i| bits | 1 << i);
+    if seen >= 1 << 12 || seen.count_ones() != 4 {
+        return false;
+    }
+    if !check {
+        return true;
+    }
+    let [BlockStateSampler::Aquifer(AquiferSampler::Aquifer(aquifer))] =
+        &*sampler.state_sampler.samplers
+    else {
+        return false;
+    };
+    let volume = sampler.volume();
+    let col = index / volume.size_y;
+    let pos = pumpkin_util::math::vector3::Vector3::new(
+        volume.block_x(col % volume.size_x),
+        volume.block_y(index % volume.size_y),
+        volume.block_z(col / volume.size_x),
+    );
+    aquifer.check_order(&pos, indices)
+}
+
 pub struct BlockJob<'a> {
+    pub grid: Option<AquiferGrid>,
     pub density: &'a [f32],
     pub height: usize,
     pub planes: usize,
@@ -174,6 +228,7 @@ pub(crate) struct Decisions<'a> {
     ids: &'a [u32],
     start: usize,
     verify: bool,
+    check_order: bool,
     mismatch: bool,
 }
 
@@ -183,11 +238,14 @@ impl Decisions<'_> {
         &mut self,
         index: usize,
         default: &'static BlockState,
-        sample: impl FnOnce() -> &'static BlockState,
+        sample: impl FnOnce(Option<[usize; 4]>) -> &'static BlockState,
     ) -> &'static BlockState {
         let id = self.ids[index - self.start];
+        if id & !0xffff == ORDER_TAG {
+            return sample((!self.check_order).then(|| point_order(id)));
+        }
         if id == u32::MAX {
-            return sample();
+            return sample(None);
         }
         let selected = if id == u32::from(BlockStateId::AIR.as_u16()) {
             Block::AIR.default_state
@@ -195,7 +253,7 @@ impl Decisions<'_> {
             default
         };
         if self.verify {
-            let expected = sample();
+            let expected = sample(None);
             self.mismatch |= expected.id != selected.id;
             expected
         } else {
@@ -233,6 +291,10 @@ pub(crate) fn place_blocks<'a>(
             .clamp(0, volume.size_y as i32) as usize
     });
     let job = BlockJob {
+        grid: match aquifer {
+            AquiferSampler::Aquifer(aquifer) => aquifer.spe_grid(&volume),
+            _ => None,
+        },
         density,
         height: volume.size_y,
         planes: volume.size_z,
@@ -248,7 +310,18 @@ pub(crate) fn place_blocks<'a>(
         // World writes update heightmaps and emitters. Check the entire band
         // before the first write so no part of a malformed reply is committed.
         let mut count = 0;
-        for &id in ids {
+        let start = planes.start * volume.size_x * volume.size_y;
+        let mut ranked = 0;
+        let check = verify || (job.grid.is_some() && RANK_TESTED.load(Ordering::Relaxed) == 0);
+        for (i, &id) in ids.iter().enumerate() {
+            if id & !0xffff == ORDER_TAG {
+                if job.grid.is_none() || !valid_order(sampler, i + start, id, check) {
+                    place(sampler, planes, None);
+                    return None;
+                }
+                ranked += 1;
+                continue;
+            }
             if id == u32::MAX {
                 continue;
             }
@@ -260,11 +333,19 @@ pub(crate) fn place_blocks<'a>(
         }
         let mut band = Decisions {
             ids,
-            start: planes.start * volume.size_x * volume.size_y,
+            start,
             verify,
+            check_order: check,
             mismatch: false,
         };
         place(sampler, planes, Some(&mut band));
-        (!band.mismatch).then_some(count)
+        if band.mismatch {
+            return None;
+        }
+        if ranked != 0 {
+            let meter = if check { &RANK_TESTED } else { &RANK_USED };
+            meter.fetch_add(ranked, Ordering::Relaxed);
+        }
+        Some(count)
     });
 }
