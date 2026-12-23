@@ -1,6 +1,8 @@
 //! Assemble the two-column SIMD interpolator on the build host.
 
-use crate::layout::{CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, WIDTH};
+use crate::layout::{
+    CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, SQUEEZE, WIDTH,
+};
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
 
 // The SDK assembler lacks these conversions. FESD widens the even words
@@ -32,6 +34,22 @@ pub(crate) fn lerp(a: &mut SpuAsm, dst: Reg, start: Reg, end: Reg, delta: Reg) {
     round(a, dst);
 }
 
+// Match UnaryOperation::Squeeze on the rounded interpolation result. The
+// quotient by 24 is either exact or at least 1/6 of a binary32 ulp from
+// a midpoint, so a binary64 reciprocal suffices before rounding to f32.
+fn squeeze(a: &mut SpuAsm, value: Reg) {
+    convert(a, FESD, value, value);
+    a.dfm(r81, value, value);
+    round(a, r81);
+    a.dfm(r81, r81, value);
+    round(a, r81);
+    a.dfm(r81, r81, r73);
+    round(a, r81);
+    a.dfm(value, value, r17).dfs(value, value, r81);
+    round(a, value);
+    convert(a, FRDS, value, value);
+}
+
 pub fn assemble() -> Result<Vec<u8>, AsmError> {
     const INPUT: i16 = 0x2000;
     const OUTPUT: i16 = 0x4000;
@@ -47,6 +65,8 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     let pair = a.create_label();
     let y = a.create_label();
     let advance = a.create_label();
+    let squeeze_loop = a.create_label();
+    let send = a.create_label();
     let put = a.create_label();
 
     // The first two words at 0x1000 hold the input and output addresses.
@@ -62,6 +82,7 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         (r17, [0.5, 0.5]),
         (r18, [0.0, 0.25]),
         (r19, [0.125, 0.125]),
+        (r73, [1.0 / 24.0; 2]),
     ];
     let shuffles = [
         // Two scalar corner samples into the even words for FESD.
@@ -88,12 +109,12 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         label
     });
 
-    // The low byte of a nonzero request is the number of vertical cells.
+    // The high bit of the command requests the final density transform.
     a.bind_label(job)
         .rdch(r9, channels::SPU_RdInMbox)
         .brz(r9, stop);
     a.mfc_dma(r6, r0, r4, r8, r0, r2);
-    a.andi(r10, r9, 255).ai(r61, r10, 1);
+    a.andi(r10, r9, (SQUEEZE - 1) as i16).ai(r61, r10, 1);
     a.shli(r11, r61, 2).mpyi(r12, r11, GRID_X as i16);
     a.shli(r13, r10, 5).shli(r14, r13, 3);
     a.mov(r32, r7).mov(r26, r0).il(r27, CELL_XZ as i16);
@@ -161,8 +182,27 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.a(r29, r29, r11).ai(r28, r28, -1).brnz(r28, x);
     a.dfa(r26, r26, r16).ai(r27, r27, -1).brnz(r27, z);
 
+    // Process the resident slab before its PUT. Limit the magnitude using
+    // integer comparisons so both signed zeros and the exact endpoints survive.
+    a.andi(r75, r9, SQUEEZE as i16).brz(r75, send);
+    a.ilhu(r76, 0x3f80).mov(r77, r7).rotmi(r78, r14, -1);
+    a.bind_label(squeeze_loop).lqd(r79, r77, 0);
+    a.andc(r80, r79, r71).clgt(r80, r80, r76);
+    a.and(r81, r79, r71)
+        .or(r81, r81, r76)
+        .selb(r79, r79, r81, r80);
+    a.rotqbyi(r80, r79, 4);
+    squeeze(&mut a, r79);
+    squeeze(&mut a, r80);
+    a.shufb(r79, r79, r80, r23).stqd(r79, r77, 0);
+    a.ai(r77, r77, 16).ai(r78, r78, -1).brnz(r78, squeeze_loop);
+
     // Eight columns per PUT, at most 16 KiB. Echo only after all writes finish.
-    a.mov(r62, r7).mov(r63, r5).il(r64, 8).sync();
+    a.bind_label(send)
+        .mov(r62, r7)
+        .mov(r63, r5)
+        .il(r64, 8)
+        .sync();
     a.bind_label(put).mfc_dma(r62, r0, r63, r14, r0, r3);
     a.a(r62, r62, r14)
         .a(r63, r63, r14)

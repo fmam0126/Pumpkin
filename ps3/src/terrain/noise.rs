@@ -1,6 +1,6 @@
 use super::{
-    CAVE_STATS, HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, NoiseWorker, SURFACE_STATS,
-    TEMP_STATS, layout::*,
+    CAVE_STATS, EXTRA, EXTRA_STATS, HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, NoiseWorker,
+    SURFACE_STATS, TEMP_STATS, layout::*,
 };
 use pumpkin_util::noise::{
     perlin::{Noise, PerlinNoise, spe::GRADIENTS},
@@ -8,6 +8,7 @@ use pumpkin_util::noise::{
 };
 use pumpkin_world::generation::noise::{
     perlin::DoublePerlinNoiseSampler,
+    router::density_volume::DensityBuffer,
     spe::{CaveGrid, ClimateBatch, ClimateField, LimitFields, SIDE, SurfaceNoise},
 };
 
@@ -421,13 +422,13 @@ fn finish_grid(
     }
 }
 
-fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<u8> {
+fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize, count: usize) -> Option<u8> {
     let v = job.volume;
     input.reserve_axes();
     let command = input.normal(
         job.sampler,
         SHORT_STACK + job.first_page,
-        CAVE_PLANES,
+        count,
         GRID,
         v.size_y,
     )?;
@@ -442,7 +443,7 @@ fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<
         for x in 0..GRID {
             normal_x(&mut page[X + 4 * x..], n, f64::from(v.block_x(x)) * xz);
         }
-        for z in 0..CAVE_PLANES {
+        for z in 0..count {
             let (k, rel, alpha) =
                 PerlinNoise::axis(f64::from(v.block_z(start + z)) * xz, n.offset_z);
             axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
@@ -458,25 +459,88 @@ fn prepare_caves(job: &CaveGrid<'_>, input: &mut Input, start: usize) -> Option<
     Some(command)
 }
 
+fn supported(job: &CaveGrid<'_>) -> bool {
+    let v = job.volume;
+    v.size_x == GRID
+        && v.size_z == GRID
+        && (2..=MAX_Y).contains(&v.size_y)
+        && job.sampler.normal().layers().len() == job.pages
+        && SHORT_STACK + job.first_page + job.pages <= CACHE_PAGES
+}
+
+fn fill_cave(job: &CaveGrid<'_>, dst: &mut [f32], start: usize, count: usize) {
+    let v = job.volume;
+    let region = DensityVolume {
+        min_block_z: v.block_z(start),
+        size_z: count,
+        ..*v
+    };
+    job.sampler
+        .add_to_volume(dst, &region, job.xz_scale, job.y_scale, 1.0);
+}
+
+// Submit the next fields before sampling the last one. The in-flight
+// fields are disjoint and can complete in any order.
+pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> bool {
+    if jobs.len() < 2 || !jobs.iter().all(supported) {
+        return false;
+    }
+    let mut next = 0;
+    let pending = std::array::from_fn::<_, { NOISE_WORKERS + 1 }, _>(|i| {
+        if next + 1 >= jobs.len() {
+            return None;
+        }
+        let (slot, meter) = if i == 0 {
+            (&EXTRA, &EXTRA_STATS)
+        } else {
+            (&NOISE[i - 1], &CAVE_STATS)
+        };
+        let mut worker = slot.try_lock().ok()?;
+        if !worker.available() {
+            return None;
+        }
+        let job = &jobs[next];
+        let arg = prepare_caves(job, &mut worker.input, 0, GRID)?;
+        if !worker.submit_noise(arg, meter, job.field, outputs[next].len()) {
+            return None;
+        }
+        next += 1;
+        Some(worker)
+    });
+    for (job, output) in jobs[next..].iter().zip(&mut outputs[next..]) {
+        output.fill(0.0);
+        if !caves(job, output) {
+            fill_cave(job, output, 0, GRID);
+        }
+    }
+    for (mut worker, (job, output)) in pending.into_iter().flatten().zip(jobs.iter().zip(outputs)) {
+        output.fill(0.0);
+        finish_grid(
+            &mut worker,
+            output,
+            GRID * job.volume.size_y,
+            |dst, z, count| {
+                fill_cave(job, dst, z, count);
+            },
+        );
+    }
+    true
+}
+
 // Give each noise worker two independent planes. The PPU starts with the fifth.
 const CAVE_PLANES: usize = GRID / NOISE_WORKERS;
 
 pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
-    let v = job.volume;
-    if v.size_x != GRID
-        || v.size_z != GRID
-        || !(2..=MAX_Y).contains(&v.size_y)
-        || job.sampler.normal().layers().len() != job.pages
-    {
+    if !supported(job) {
         return false;
     }
-    let plane = GRID * v.size_y;
+    let plane = GRID * job.volume.size_y;
     let pending = std::array::from_fn::<_, NOISE_WORKERS, _>(|i| {
         let mut worker = NOISE[i].try_lock().ok()?;
         if !worker.available() {
             return None;
         }
-        let arg = prepare_caves(job, &mut worker.input, i * CAVE_PLANES)?;
+        let arg = prepare_caves(job, &mut worker.input, i * CAVE_PLANES, CAVE_PLANES)?;
         worker
             .submit_noise(arg, &CAVE_STATS, job.field, CAVE_PLANES * plane)
             .then_some(worker)
@@ -485,18 +549,9 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
         return false;
     }
 
-    let fill = |dst: &mut [f32], start: usize, count: usize| {
-        let region = DensityVolume {
-            min_block_z: v.block_z(start),
-            size_z: count,
-            ..*v
-        };
-        job.sampler
-            .add_to_volume(dst, &region, job.xz_scale, job.y_scale, 1.0);
-    };
     let split = NOISE_WORKERS * CAVE_PLANES;
     let (bands, tail) = buffer.split_at_mut(split * plane);
-    fill(tail, split, GRID - split);
+    fill_cave(job, tail, split, GRID - split);
     for (i, (band, worker)) in bands
         .chunks_exact_mut(plane * CAVE_PLANES)
         .zip(pending)
@@ -505,10 +560,10 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
         let offset = i * CAVE_PLANES;
         if let Some(mut worker) = worker {
             finish_grid(&mut worker, band, plane, |dst, z, count| {
-                fill(dst, offset + z, count)
+                fill_cave(job, dst, offset + z, count)
             });
         } else {
-            fill(band, offset, CAVE_PLANES);
+            fill_cave(job, band, offset, CAVE_PLANES);
         }
     }
     true

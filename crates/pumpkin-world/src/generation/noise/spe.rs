@@ -2,7 +2,7 @@
 
 use super::{
     BlockStateSampler, ChunkNoiseGenerator, aquifer_sampler::AquiferSampler,
-    perlin::DoublePerlinNoiseSampler,
+    perlin::DoublePerlinNoiseSampler, router::density_volume::DensityBuffer,
 };
 use crate::generation::proto_chunk::ProtoChunk;
 use pumpkin_data::{Block, BlockState, BlockStateId, chunk::DoublePerlinNoiseParameters as Params};
@@ -42,6 +42,10 @@ pub struct CaveGrid<'a> {
 
 type SampleCaves = fn(&CaveGrid<'_>, &mut [f32]) -> bool;
 pub static SAMPLE_CAVES: OnceLock<SampleCaves> = OnceLock::new();
+
+type SampleBranches = fn(&[CaveGrid<'_>], &mut [DensityBuffer]) -> bool;
+/// Batch only the cave fields requested by this interval selector.
+pub static SAMPLE_BRANCHES: OnceLock<SampleBranches> = OnceLock::new();
 
 // Each nonzero octave contributes one layer from each half of NormalNoise.
 // Different scales of the same field share permutations, never coordinates.
@@ -87,18 +91,13 @@ const CAVE_PAGES: [Option<(usize, usize, usize)>; Params::COUNT] = {
     slots
 };
 
-pub(crate) fn sample_caves(
+pub(crate) fn cave_grid<'a>(
     data: &pumpkin_data::noise_router::NoiseData,
-    sampler: &DoublePerlinNoiseSampler,
-    volume: &DensityVolume,
-    buffer: &mut [f32],
-) -> bool {
-    let (Some(run), Some((field, first_page, pages))) =
-        (SAMPLE_CAVES.get(), CAVE_PAGES[data.noise_id.id])
-    else {
-        return false;
-    };
-    let grid = CaveGrid {
+    sampler: &'a DoublePerlinNoiseSampler,
+    volume: &'a DensityVolume,
+) -> Option<CaveGrid<'a>> {
+    let (field, first_page, pages) = CAVE_PAGES[data.noise_id.id]?;
+    Some(CaveGrid {
         sampler,
         volume,
         xz_scale: data.xz_scale,
@@ -106,8 +105,7 @@ pub(crate) fn sample_caves(
         field,
         first_page,
         pages,
-    };
-    run(&grid, buffer)
+    })
 }
 
 pub const SIDE: usize = super::CHUNK_DIM as usize;

@@ -19,7 +19,14 @@ fn alpha(a: &mut SpuAsm, dst: Reg, axis: Reg) {
     convert(a, FESD, dst, dst);
 }
 
-pub fn assemble() -> Result<Vec<u8>, AsmError> {
+fn publish(a: &mut SpuAsm, value: Reg) {
+    a.stqd(value, r96, 0)
+        .sync()
+        .mfc_dma(r96, r0, r95, r97, r0, r3)
+        .mfc_wait_tag(r1, r15);
+}
+
+pub fn assemble(managed: bool) -> Result<Vec<u8>, AsmError> {
     const INPUT: u32 = 0x2000;
     const SUM: u32 = INPUT + (NOISE_IN * 4) as u32;
     const OUTPUT: u32 = SUM + (NOISE_OUT * 16) as u32;
@@ -44,6 +51,10 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
         .il(r2, mfc::GET_CMD as i16)
         .il(r3, mfc::PUT_CMD as i16);
     a.lqa(r4, 0x1000).rotqbyi(r5, r4, 4);
+    if managed {
+        a.rotqbyi(r95, r4, 8).ila(r96, 0x1010).il(r97, 4);
+        publish(&mut a, r1);
+    }
     a.ila(r6, INPUT).ila(r7, SUM).il(r8, 16384);
     a.il(r92, (PAGE * 4) as i16).il(r14, (GRAD * 4) as i16);
     a.ilhu(r71, 0x8000).ila(r72, OUTPUT);
@@ -211,7 +222,12 @@ pub fn assemble() -> Result<Vec<u8>, AsmError> {
     a.sync()
         .mfc_dma(r72, r0, r5, r74, r0, r3)
         .mfc_wait_tag(r1, r15);
-    a.wrch(channels::SPU_WrOutMbox, r9).br(job);
+    if managed {
+        publish(&mut a, r9);
+    } else {
+        a.wrch(channels::SPU_WrOutMbox, r9);
+    }
+    a.br(job);
     a.bind_label(stop).stop(0x2000).align_16();
     for (label, (_, words)) in labels.into_iter().zip(masks) {
         a.bind_label(label);

@@ -68,10 +68,10 @@ def main():
     experiment.add_argument("--density", action="store_const", dest="variant", const="density",
                             help="Build the asynchronous SPE terrain experiment")
     experiment.add_argument("--terrain", action="store_const", dest="variant", const="terrain",
-                            help="Build the five-worker SPE terrain experiment")
+                            help="Build the PS3 terrain experiment")
     args = parser.parse_args()
     # A link-only rebuild must never pick up the previous title's save path.
-    variant = "terrain-109" if args.variant == "terrain" else args.variant or ""
+    variant = "terrain-110" if args.variant == "terrain" else args.variant or ""
     target = TARGET / variant
     dist = DIST / variant
     archive = target / TRIPLE / "release/libpumpkin_ps3.a"

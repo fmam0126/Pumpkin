@@ -115,6 +115,80 @@ impl IntervalSelect {
             max_value,
         }
     }
+
+    fn select(&self, input: f32) -> usize {
+        self.thresholds
+            .iter()
+            .position(|&threshold| input < threshold)
+            .unwrap_or(self.thresholds.len())
+    }
+
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    fn sample_cave_branches(
+        &self,
+        stack: &mut [ChunkNoiseFunctionComponent],
+        buffer: &mut [f32],
+        volume: &DensityVolume,
+    ) -> bool {
+        use crate::generation::noise::{
+            router::proto_noise_router::{
+                DependentProtoNoiseFunctionComponent::Linear,
+                IndependentProtoNoiseFunctionComponent::Noise,
+            },
+            spe::SAMPLE_BRANCHES,
+        };
+        let Some(run) = SAMPLE_BRANCHES.get() else {
+            return false;
+        };
+        // IntervalSelectFunction samples only the fields selected in this volume.
+        let mut slots = vec![usize::MAX; self.functions_indices.len()];
+        let mut grids = Vec::new();
+        for &value in &*buffer {
+            let selected = self.select(value);
+            if slots[selected] != usize::MAX {
+                continue;
+            }
+            let branch = self.functions_indices[selected];
+            let index = match stack[branch] {
+                ChunkNoiseFunctionComponent::Dependent(Linear(op)) => op.input_index,
+                _ => branch,
+            };
+            // Do not reorder through caches or dependent noise.
+            let ChunkNoiseFunctionComponent::Independent(Noise(noise)) = stack[index] else {
+                return false;
+            };
+            let Some(grid) = noise.cave_grid(volume) else {
+                return false;
+            };
+            slots[selected] = grids.len();
+            grids.push(grid);
+        }
+        if grids.len() == 1 {
+            let index = self.functions_indices[self.select(buffer[0])];
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut stack[..=index],
+                buffer,
+                volume,
+            );
+            return true;
+        }
+        let mut outputs: Vec<_> = grids
+            .iter()
+            .map(|_| DensityBuffer::acquire(volume))
+            .collect();
+        if !run(&grids, &mut outputs) {
+            return false;
+        }
+        for (i, value) in buffer.iter_mut().enumerate() {
+            let selected = self.select(*value);
+            let raw = outputs[slots[selected]][i];
+            *value = match stack[self.functions_indices[selected]] {
+                ChunkNoiseFunctionComponent::Dependent(Linear(op)) => op.data.apply_density(raw),
+                _ => raw,
+            };
+        }
+        true
+    }
 }
 
 impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
@@ -128,15 +202,7 @@ impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
             pos,
         );
 
-        let mut selected_index = self.thresholds.len();
-        for (i, &threshold) in self.thresholds.iter().enumerate() {
-            if input_val < threshold {
-                selected_index = i;
-                break;
-            }
-        }
-
-        let func_index = self.functions_indices[selected_index];
+        let func_index = self.functions_indices[self.select(input_val)];
         ChunkNoiseFunctionComponent::sample_from_stack(&mut component_stack[..=func_index], pos)
     }
 
@@ -151,6 +217,10 @@ impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
             buffer,
             volume,
         );
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if self.sample_cave_branches(component_stack, buffer, volume) {
+            return;
+        }
         let mut function_buffers = Vec::with_capacity(self.functions_indices.len());
         for &function_index in self.functions_indices {
             let mut function_buffer = DensityBuffer::acquire(volume);
@@ -161,15 +231,9 @@ impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
             );
             function_buffers.push(function_buffer);
         }
+
         for (index, value) in buffer.iter_mut().enumerate() {
-            let mut selected_index = self.thresholds.len();
-            for (i, &threshold) in self.thresholds.iter().enumerate() {
-                if *value < threshold {
-                    selected_index = i;
-                    break;
-                }
-            }
-            *value = function_buffers[selected_index][index];
+            *value = function_buffers[self.select(*value)][index];
         }
     }
 }

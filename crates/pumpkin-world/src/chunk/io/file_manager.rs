@@ -43,6 +43,21 @@ struct RegionState<R> {
     needs_sync: bool,
 }
 
+impl<R: RegionFile> RegionState<R> {
+    fn flush(&mut self, sync: bool) -> std::io::Result<()> {
+        #[cfg(target_vendor = "ps3")]
+        let started = Instant::now();
+        self.file.flush(sync)?;
+        #[cfg(target_vendor = "ps3")]
+        pumpkin_util::ps3_metrics::record_storage(|s| s.flush.record(started.elapsed()));
+        if sync {
+            self.needs_sync = false;
+        }
+        self.staged_since = None;
+        Ok(())
+    }
+}
+
 struct RegionEntry<R, D> {
     path: PathBuf,
     region: Vector2<i32>,
@@ -121,12 +136,7 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
         {
             return Ok(());
         }
-        state.file.flush(sync)?;
-        if sync {
-            state.needs_sync = false;
-        }
-        state.staged_since = None;
-        Ok(())
+        state.flush(sync)
     }
 }
 
@@ -206,6 +216,8 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
         );
         let retry = chunks.clone();
         let entry = self.clone();
+        #[cfg(target_vendor = "ps3")]
+        let started = Instant::now();
         let encoded = run_cpu(move || {
             chunks
                 .into_par_iter()
@@ -234,13 +246,13 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut error = None;
-                    let mut staged = false;
+                    let mut staged = 0;
                     for chunk in encoded {
                         match chunk {
                             Ok(Some((index, hash, chunk))) => {
                                 state.file.stage_chunk(index, chunk);
                                 entry.hashes[index].store(hash, Ordering::Relaxed);
-                                staged = true;
+                                staged += 1;
                             }
                             Ok(None) => {}
                             Err(err) => {
@@ -248,15 +260,16 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
                             }
                         }
                     }
-                    if staged {
+                    #[cfg(target_vendor = "ps3")]
+                    pumpkin_util::ps3_metrics::record_storage(|s| {
+                        s.save.record(started.elapsed());
+                        s.staged += staged;
+                    });
+                    if staged != 0 {
                         state.needs_sync = true;
                         state.staged_since.get_or_insert_with(Instant::now);
                         if R::FLUSH_DELAY.is_zero() {
-                            state
-                                .file
-                                .flush(false)
-                                .map_err(ChunkWritingError::IoError)?;
-                            state.staged_since = None;
+                            state.flush(false).map_err(ChunkWritingError::IoError)?;
                         }
                     }
                     error.map_or(Ok(()), Err)

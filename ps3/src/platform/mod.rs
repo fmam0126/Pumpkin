@@ -24,7 +24,7 @@ pub const ROOT: &str = "/dev_hdd0/data/PUMPKNSPE";
 #[cfg(all(feature = "density", not(feature = "terrain")))]
 pub const ROOT: &str = "/dev_hdd0/data/PUMPKNDEN";
 #[cfg(feature = "terrain")]
-pub const ROOT: &str = "/dev_hdd0/data/PUMPKN109";
+pub const ROOT: &str = "/dev_hdd0/data/PUMPKN110";
 
 pub(crate) use files::recover_save;
 pub(crate) use threads::register as init_thread;

@@ -21,7 +21,8 @@ use std::{
 const FONT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const WIDTH: usize = get_raster_width(FONT, HEIGHT);
-const ROW_HEIGHT: usize = HEIGHT.val() + 3;
+// Preserve two log lines below the terrain counters at 480p.
+const ROW_HEIGHT: usize = HEIGHT.val() + if cfg!(feature = "terrain") { 2 } else { 3 };
 const WIDE_COLUMNS: usize = 96;
 const MARGIN: usize = 24;
 const IO_BYTES: usize = 1024 * 1024;
@@ -112,7 +113,7 @@ fn status_rows(cols: usize) -> usize {
     3 + timings
         + cfg!(any(feature = "spe", feature = "density")) as usize
         + cfg!(feature = "density") as usize
-        + (5 + usize::from(cols >= WIDE_COLUMNS)) * cfg!(feature = "terrain") as usize
+        + (6 + 2 * usize::from(cols >= WIDE_COLUMNS)) * cfg!(feature = "terrain") as usize
 }
 
 impl Display {
@@ -168,7 +169,7 @@ impl Display {
             #[cfg(any(feature = "spe", feature = "density"))]
             self.status.push_str(&crate::spe::status());
             #[cfg(feature = "terrain")]
-            crate::terrain::write_status(&mut self.status, &sample.generation.placement_profile);
+            crate::terrain::write_status(&mut self.status, &sample);
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
         }
@@ -269,7 +270,7 @@ fn draw(back: &Framebuffer, cols: usize, status: &str, lines: Option<&VecDeque<S
     let body = lines.into_iter().flatten().map(String::as_str);
     for (row, line) in header.chain(body).enumerate() {
         let level = match line.split_ascii_whitespace().next() {
-            Some("TICK" | "MEM" | "GEN" | "DENS" | "SPE" | "PPU") => [109, 200, 255],
+            Some("TICK" | "MEM" | "GEN" | "DENS" | "SPE" | "PPU" | "SAVE") => [109, 200, 255],
             Some("WARN") => [255, 193, 90],
             Some("ERROR") => [255, 105, 97],
             Some("INFO") => [105, 217, 163],

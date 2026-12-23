@@ -1,24 +1,26 @@
-//! The terrain build adds independent raw SPUs to the two density workers.
+//! The terrain build adds noise and block processing to the two density workers.
 
 mod blocks;
 mod layout;
 mod noise;
 
-use crate::mailbox::{Mailbox, STALLED};
+use crate::mailbox::{Mailbox, stalled};
 use ps3::spu::DmaBuf;
-use pumpkin_util::ps3_metrics::{PlacementProbe, PlacementProfile};
+use pumpkin_util::ps3_metrics::{PlacementProbe, Sample};
 use pumpkin_world::chunk::palette::spe::PACK_INDEXED;
 use pumpkin_world::generation::noise::spe::{
-    PLACE_BLOCKS, PROFILE_PLACEMENT, RANK_AQUIFER, RANK_TESTED, RANK_USED, SAMPLE_CAVES,
-    SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
+    PLACE_BLOCKS, PROFILE_PLACEMENT, RANK_AQUIFER, RANK_TESTED, RANK_USED, SAMPLE_BRANCHES,
+    SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
 use pumpkin_world::lighting::spe::SCAN_SKY;
 use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
 
 const NOISE_WORKERS: usize = 2;
 const NOISE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noise.spu"));
+const CAVE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cave.spu"));
 const BLOCK_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blocks.spu"));
-const _: () = assert!(NOISE_CODE.len() <= 0x1000 && BLOCK_CODE.len() <= 0x1000);
+const _: () =
+    assert!(NOISE_CODE.len() <= 0x1000 && BLOCK_CODE.len() <= 0x1000 && CAVE_CODE.len() <= 0x1000);
 
 pub struct Kernels {
     pub noise: bool,
@@ -26,6 +28,7 @@ pub struct Kernels {
     pub aquifer: bool,
     pub surface: bool,
     pub caves: bool,
+    pub managed: bool,
     pub profile: bool,
     pub climate: bool,
     pub light: bool,
@@ -78,9 +81,22 @@ impl Kernels {
                 }
             }
         }
+        if self.managed {
+            let mut worker = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+            let result =
+                Mailbox::start_managed(CAVE_CODE, worker.input.ea(), worker.output.ea_mut());
+            worker.attach(result, verify);
+            if worker.active {
+                tracing::info!("SPE managed cave worker ready");
+            }
+        }
+        let noise = NOISE_STATS.totals.lock().active;
+        if self.caves && (noise > 0 || EXTRA_STATS.totals.lock().active > 0) {
+            let _ = SAMPLE_BRANCHES.set(noise::branches);
+        }
         tracing::info!(
             "SPE terrain ready, noise {}, blocks {}, verify all = {verify}",
-            NOISE_STATS.totals.lock().active,
+            noise,
             BLOCK_STATS.totals.lock().active,
         );
     }
@@ -123,6 +139,11 @@ impl Meter {
     }
 
     fn write(&self, text: &mut String) {
+        let totals = *self.totals.lock();
+        self.write_totals(text, totals);
+    }
+
+    fn write_totals(&self, text: &mut String, totals: Totals) {
         let Totals {
             active,
             used,
@@ -130,9 +151,10 @@ impl Meter {
             late,
             failed,
             ..
-        } = *self.totals.lock();
+        } = totals;
         let _ = write!(text, "SPE  {}", self.name);
-        if self.bit == NOISE_STATS.bit || self.bit == BLOCK_STATS.bit {
+        if self.bit == NOISE_STATS.bit || self.bit == BLOCK_STATS.bit || self.bit == EXTRA_STATS.bit
+        {
             let _ = write!(text, " {active}");
         }
         let _ = writeln!(
@@ -152,6 +174,7 @@ static LAND_STATS: Meter = Meter::new("land", 6);
 static SKY_STATS: Meter = Meter::new("sky", 7);
 // A separate first-result check per cave field, including after a late upload.
 static CAVE_STATS: Meter = Meter::new("caves", 13);
+static EXTRA_STATS: Meter = Meter::new("managed", 32);
 static PACK_STATS: [Meter; 5] = [
     Meter::new("pack4", 8),
     Meter::new("pack5", 9),
@@ -160,12 +183,23 @@ static PACK_STATS: [Meter; 5] = [
     Meter::new("pack8", 12),
 ];
 
-pub fn write_status(text: &mut String, profile: &PlacementProfile) {
+pub fn write_status(text: &mut String, sample: &Sample) {
+    let profile = &sample.generation.placement_profile;
     NOISE_STATS.write(text);
     BLOCK_STATS.write(text);
     let surface = *SURFACE_STATS.totals.lock();
     let depth = *DEPTH_STATS.totals.lock();
     let climate = [&TEMP_STATS, &HUMID_STATS, &LAND_STATS].map(|m| *m.totals.lock());
+    let mut caves = *CAVE_STATS.totals.lock();
+    let extra = *EXTRA_STATS.totals.lock();
+    let show_sixth = extra.active != 0 || extra.failed != 0;
+    caves.used += extra.used;
+    caves.checked += extra.checked;
+    caves.sent += extra.sent;
+    caves.late += extra.late;
+    caves.failed += extra.failed;
+    caves.hits += extra.hits;
+    caves.uploads += extra.uploads;
     let _ = writeln!(
         text,
         "SPE  surf {}/{} depth {}/{} | {} late {} fail",
@@ -186,10 +220,9 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
             climate.iter().map(|t| t.failed).sum::<u32>()
         );
     } else {
-        CAVE_STATS.write(text);
+        CAVE_STATS.write_totals(text, caves);
     }
     let noise = *NOISE_STATS.totals.lock();
-    let caves = *CAVE_STATS.totals.lock();
     if PROFILE_PLACEMENT.get().is_some() {
         let ns = |p: &PlacementProbe| {
             p.timed
@@ -218,6 +251,15 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
             pack.iter().map(|t| t.late).sum::<u32>() + sky.late,
             pack.iter().map(|t| t.failed).sum::<u32>() + sky.failed
         );
+    } else if RANK_AQUIFER.get().is_some() && show_sixth {
+        // Verification retains PPU results, so the used percentages are zero.
+        let _ = writeln!(
+            text,
+            "SPE  sixth {} {} chk | aquifer {} chk",
+            extra.active,
+            extra.checked,
+            RANK_TESTED.load(std::sync::atomic::Ordering::Relaxed),
+        );
     } else {
         // A timely reply can still arrive after the PPU computed some planes.
         let share = |t: &Totals| (t.used * 100).checked_div(t.sent).unwrap_or_default();
@@ -229,11 +271,30 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
                 RANK_USED.load(Ordering::Relaxed),
                 RANK_TESTED.load(Ordering::Relaxed)
             );
+        } else if show_sixth {
+            let _ = write!(text, "SPE  sixth {} {} used", extra.active, extra.used);
         } else {
             text.push_str("SPE  samples used/sent");
         }
         let _ = writeln!(text, " | limit {}% caves {}%", share(&noise), share(&caves));
     }
+    let io = &sample.storage;
+    let retained = io.retained;
+    let _ = writeln!(
+        text,
+        "SAVE {} held {} live {} unloading | {} staged {:.1} ms",
+        retained.holders,
+        retained.published,
+        retained.unloading,
+        io.staged,
+        io.save.elapsed.as_secs_f64() * 1000.0,
+    );
+    let (used, checked) = crate::spe::squeeze_counts();
+    let _ = writeln!(
+        text,
+        "SPE  squeeze {used}/{checked} | jobs/ms queue {} flush {}",
+        sample.generation.queue, io.flush,
+    );
     let _ = writeln!(
         text,
         "SPE  tables hits/uploads | limit {}/{} flat {}/{} caves {}/{}",
@@ -258,6 +319,7 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
             profile.writes.timed.count
         );
     }
+    EXTRA_STATS.write_totals(text, extra);
     SURFACE_STATS.write(text);
     DEPTH_STATS.write(text);
     TEMP_STATS.write(text);
@@ -270,10 +332,12 @@ pub fn write_status(text: &mut String, profile: &PlacementProfile) {
 }
 
 type NoiseWorker = Worker<noise::Input, { layout::NOISE_OUT }>;
+static EXTRA: Mutex<NoiseWorker> = Mutex::new(Worker::new(&EXTRA_STATS, noise::Input::EMPTY));
 static NOISE: [Mutex<NoiseWorker>; NOISE_WORKERS] =
     [const { Mutex::new(Worker::new(&NOISE_STATS, noise::Input::EMPTY)) }; NOISE_WORKERS];
 
 pub fn shutdown() {
+    EXTRA.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     blocks::WORKER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -315,7 +379,12 @@ impl<T, const N: usize> Worker<T, N> {
     }
 
     fn start(&mut self, code: &[u8], verify: bool) {
-        match Mailbox::start(code, self.input.ea(), self.output.ea_mut()) {
+        let result = Mailbox::start(code, self.input.ea(), self.output.ea_mut());
+        self.attach(result, verify);
+    }
+
+    fn attach(&mut self, result: Result<Mailbox, Box<dyn std::error::Error>>, verify: bool) {
+        match result {
             Ok(mailbox) => {
                 self.mailbox = Some(mailbox);
                 self.active = true;
@@ -373,7 +442,7 @@ impl<T, const N: usize> Worker<T, N> {
         if let Some(started) = self.pending
             && !self.poll()
         {
-            if self.active && started.elapsed() >= STALLED {
+            if self.active && stalled(started, || self.checked = 0) {
                 self.disable("stalled");
             }
             return false;

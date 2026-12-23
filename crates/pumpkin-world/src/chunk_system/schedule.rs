@@ -1540,6 +1540,17 @@ impl GenerationSchedule {
         self.running_task_count -= 1;
     }
 
+    #[cfg(target_vendor = "ps3")]
+    fn record_retention(&self) {
+        use pumpkin_util::ps3_metrics::{Retention, record_storage};
+        let retained = Retention {
+            holders: self.chunk_map.len(),
+            published: self.public_chunk_map.len(),
+            unloading: self.unload_chunks.len(),
+        };
+        record_storage(|s| s.retained = retained);
+    }
+
     #[expect(clippy::too_many_lines)]
     fn work(mut self, level: &Arc<Level>) {
         debug!(
@@ -1617,6 +1628,8 @@ impl GenerationSchedule {
                 self.process_unload_queue(level);
                 self.check_waiting_tasks();
                 self.retry_blocked_stages(level);
+                #[cfg(target_vendor = "ps3")]
+                self.record_retention();
                 self.last_unload = std::time::Instant::now();
             }
 
@@ -1872,6 +1885,8 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
+                        #[cfg(target_vendor = "ps3")]
+                        let queued = Instant::now();
                         self.generation_pool.spawn(move || {
                             #[cfg(target_vendor = "ps3")]
                             let started = Instant::now();
@@ -1882,6 +1897,7 @@ impl GenerationSchedule {
                             {
                                 let elapsed = started.elapsed();
                                 pumpkin_util::ps3_metrics::record_generation(|g| {
+                                    g.queue.record(started.duration_since(queued));
                                     g.total.record(elapsed);
                                     match stage {
                                         StagedChunkEnum::StructureStart
@@ -1967,6 +1983,8 @@ impl GenerationSchedule {
                         debug_assert!(self.debug_check());
                     }
                     debug_assert_eq!(self.running_task_count, 0);
+                    #[cfg(target_vendor = "ps3")]
+                    self.record_retention();
                     let changes = self.send_level.wait_and_get(level);
                     if matches!(changes, (None, None)) {
                         level.world_gen().trim_idle_workers();

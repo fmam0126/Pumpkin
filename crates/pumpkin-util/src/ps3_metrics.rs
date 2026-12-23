@@ -70,6 +70,7 @@ impl PlacementProfile {
 #[derive(Default)]
 pub struct Generation {
     pub total: Timing,
+    pub queue: Timing,
     pub structures: Timing,
     pub biomes: Timing,
     pub noise: Timing,
@@ -86,6 +87,21 @@ pub struct Generation {
     pub placement_profile: PlacementProfile,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Retention {
+    pub holders: usize,
+    pub published: usize,
+    pub unloading: usize,
+}
+
+#[derive(Default)]
+pub struct Storage {
+    pub retained: Retention,
+    pub save: Timing,
+    pub staged: usize,
+    pub flush: Timing,
+}
+
 #[derive(Default)]
 pub struct Sample {
     pub elapsed: Duration,
@@ -93,6 +109,7 @@ pub struct Sample {
     tick_time: Duration,
     pub max_tick: Duration,
     pub generation: Generation,
+    pub storage: Storage,
     pub chunks: usize,
     pub encoding_time: Duration,
 }
@@ -128,6 +145,9 @@ impl Window {
         }
         self.since = now;
         let mut sample = mem::take(&mut self.sample);
+        // The scheduler sleeps when nothing changes. Keep its last snapshot
+        // while resetting the actual work done during this interval.
+        self.sample.storage.retained = sample.storage.retained;
         sample.elapsed = elapsed;
         Some(sample)
     }
@@ -153,6 +173,12 @@ pub fn record_tick(duration: Duration) {
 pub fn record_generation(update: impl FnOnce(&mut Generation)) {
     if let Some(window) = window().as_mut() {
         update(&mut window.sample.generation);
+    }
+}
+
+pub fn record_storage(update: impl FnOnce(&mut Storage)) {
+    if let Some(window) = window().as_mut() {
+        update(&mut window.sample.storage);
     }
 }
 
@@ -183,7 +209,11 @@ mod tests {
         assert!(window.take(start + Duration::from_secs(4)).is_none());
         window.sample.tick(Duration::from_millis(10));
         window.sample.tick(Duration::from_millis(30));
+        window.sample.storage.retained.holders = 17;
+        window.sample.storage.staged = 3;
+        window.sample.storage.flush.record(Duration::from_millis(5));
         let sample = window.take(start + Duration::from_secs(6)).unwrap();
+        assert_eq!(sample.storage.staged, 3);
         assert_eq!(sample.tps(), 0.5);
         assert_eq!(sample.avg_tick(), Some(Duration::from_millis(40)));
         assert_eq!(sample.max_tick, Duration::from_millis(80));
@@ -192,5 +222,8 @@ mod tests {
         assert_eq!(stalled.tps(), 0.0);
         assert_eq!(stalled.avg_tick(), None);
         assert_eq!(stalled.max_tick, Duration::ZERO);
+        assert_eq!(stalled.storage.retained.holders, 17);
+        assert_eq!(stalled.storage.staged, 0);
+        assert_eq!(stalled.storage.flush.count, 0);
     }
 }

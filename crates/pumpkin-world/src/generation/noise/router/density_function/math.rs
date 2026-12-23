@@ -347,6 +347,21 @@ impl StaticChunkNoiseFunctionComponentImpl for Unary {
         buffer: &mut [f32],
         volume: &DensityVolume,
     ) {
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if matches!(
+            self.data.operation,
+            pumpkin_data::noise_router::UnaryOperation::Squeeze
+        ) {
+            use crate::generation::noise::router::chunk_density_function::ChunkSpecificNoiseFunctionComponent;
+            let (inputs, op) = component_stack.split_at_mut(self.input_index);
+            if let ChunkNoiseFunctionComponent::Chunk(
+                ChunkSpecificNoiseFunctionComponent::Interpolated(interpolator),
+            ) = &op[0]
+                && interpolator.sample_squeezed(inputs, buffer, volume, self.data)
+            {
+                return;
+            }
+        }
         ChunkNoiseFunctionComponent::sample_volume_from_stack(
             &mut component_stack[..=self.input_index],
             buffer,

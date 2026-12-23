@@ -404,11 +404,15 @@ impl PumpkinServer {
         // Ticker
         {
             let ticker_server = server.clone();
+            let ticker = move || Ticker::run(&ticker_server);
+            // On PS3 the simulation pool has a single dedicated worker. Running
+            // the loop there makes Server::tick's install local to that worker.
+            #[cfg(target_vendor = "ps3")]
+            server.simulation_pool.spawn(ticker);
+            #[cfg(not(target_vendor = "ps3"))]
             std::thread::Builder::new()
                 .name("Server-Ticker".into())
-                .spawn(move || {
-                    Ticker::run(&ticker_server);
-                })
+                .spawn(ticker)
                 .map_err(ServerSetupError::TickerSpawn)?;
         };
 

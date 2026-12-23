@@ -1,8 +1,10 @@
 //! Asynchronous Z-slab interpolation. The generation thread fills the other
 //! cells before collecting any replies. Only it writes to Pumpkin's buffers.
 
-use crate::layout::{CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, WIDTH};
-use crate::mailbox::{Mailbox, STALLED, STARTUP_TIMEOUT};
+use crate::layout::{
+    CELL_XZ, CELL_Y, GRID_X, INPUT_FLOATS, MAX_CELLS_Y, OUTPUT_FLOATS, SQUEEZE, WIDTH,
+};
+use crate::mailbox::{Mailbox, STARTUP_TIMEOUT, stalled};
 use ps3::spu::{self, DmaBuf};
 use pumpkin_world::generation::noise::router::{
     chunk_density_function::spe::{Fill, INTERPOLATE},
@@ -25,7 +27,7 @@ const _: () = assert!(KERNEL.len() <= 0x1000 && LANES < SLABS);
 struct Lane {
     mailbox: Option<Mailbox>,
     active: bool,
-    checked: bool,
+    checked: [bool; 2],
     verify: bool,
     late_since: Option<Instant>,
     input: DmaBuf<[f32; INPUT_FLOATS]>,
@@ -38,7 +40,7 @@ static QUEUE: [Mutex<Lane>; LANES] = [const {
     Mutex::new(Lane {
         mailbox: None,
         active: false,
-        checked: false,
+        checked: [false; 2],
         verify: false,
         late_since: None,
         input: DmaBuf::new([0.0; INPUT_FLOATS]),
@@ -53,6 +55,8 @@ struct Totals {
     checked: u64,
     used_values: u64,
     checked_values: u64,
+    squeezed: u64,
+    squeeze_checked: u64,
     late: u64,
     failures: u32,
 }
@@ -64,6 +68,8 @@ static TOTALS: spin::Mutex<Totals> = spin::Mutex::new(Totals {
     checked: 0,
     used_values: 0,
     checked_values: 0,
+    squeezed: 0,
+    squeeze_checked: 0,
     late: 0,
     failures: 0,
 });
@@ -135,8 +141,12 @@ impl Lane {
         if let Some(since) = self.late_since {
             match self.poll() {
                 Ok(true) => self.late_since = None,
-                Ok(false) if since.elapsed() < STALLED => return false,
-                Ok(false) => self.disable("stalled"),
+                Ok(false) => {
+                    if stalled(since, || self.checked.fill(false)) {
+                        self.disable("stalled");
+                    }
+                    return false;
+                }
                 Err(reason) => self.disable(reason),
             }
         }
@@ -163,10 +173,17 @@ impl Lane {
         }
     }
 
-    fn finish(&mut self, slab: usize, size: usize, buffer: &mut [f32], fill: &Fill<'_>) {
+    fn finish(
+        &mut self,
+        slab: usize,
+        size: usize,
+        buffer: &mut [f32],
+        fill: &Fill<'_>,
+        squeeze: bool,
+    ) {
         let first = self.poll();
         let ready = first == Ok(true);
-        let check = !self.checked || self.verify || !ready;
+        let check = !self.checked[usize::from(squeeze)] || self.verify || !ready;
         if check {
             fill(buffer, slab..slab + 1);
         }
@@ -201,7 +218,7 @@ impl Lane {
                 self.disable("check failed");
                 return;
             }
-            self.checked = true;
+            self.checked[usize::from(squeeze)] = true;
         } else {
             target.copy_from_slice(&output[..size]);
         }
@@ -211,8 +228,14 @@ impl Lane {
         if check {
             totals.checked += 1;
             totals.checked_values += size as u64;
+            if squeeze {
+                totals.squeeze_checked += size as u64;
+            }
         } else {
             totals.used_values += size as u64;
+            if squeeze {
+                totals.squeezed += size as u64;
+            }
         }
     }
 }
@@ -223,6 +246,7 @@ fn interpolate(
     corners: &[f32],
     buffer: &mut [f32],
     fill: &Fill<'_>,
+    squeeze: bool,
 ) -> bool {
     let height = volume.size_y;
     if volume.size_x != WIDTH
@@ -262,7 +286,8 @@ fn interpolate(
         {
             break;
         }
-        if lane.submit((height / CELL_Y) as u8, input) {
+        let command = (height / CELL_Y) as u8 | if squeeze { SQUEEZE } else { 0 };
+        if lane.submit(command, input) {
             jobs[pending] = Some(lane);
             pending += 1;
         }
@@ -272,7 +297,7 @@ fn interpolate(
     }
     fill(buffer, pending..SLABS);
     for (slab, mut lane) in jobs.into_iter().flatten().enumerate() {
-        lane.finish(slab, WIDTH * CELL_XZ * height, buffer, fill);
+        lane.finish(slab, WIDTH * CELL_XZ * height, buffer, fill, squeeze);
     }
     true
 }
@@ -306,7 +331,7 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
         "2" | "verify" => LANES,
         #[cfg(feature = "terrain")]
         "noise" | "blocks" | "both" | "surface" | "five" | "profile" | "climate" | "light"
-        | "pack" | "all" | "aquifer" => LANES,
+        | "pack" | "all" | "aquifer" | "six" => LANES,
         _ => return Err("invalid density-mode.txt".into()),
     };
     Ok(Mode {
@@ -318,9 +343,13 @@ fn mode() -> Result<Mode, Box<dyn Error>> {
             blocks: !matches!(name, "0" | "1" | "2" | "noise"),
             surface: matches!(
                 name,
-                "surface" | "five" | "profile" | "all" | "verify" | "aquifer"
+                "surface" | "five" | "profile" | "all" | "verify" | "aquifer" | "six"
             ),
-            caves: matches!(name, "surface" | "profile" | "all" | "verify" | "aquifer"),
+            caves: matches!(
+                name,
+                "surface" | "profile" | "all" | "verify" | "aquifer" | "six"
+            ),
+            managed: matches!(name, "six" | "verify"),
             profile: name == "profile",
             aquifer: matches!(name, "aquifer" | "verify"),
             climate: name == "climate",
@@ -386,6 +415,12 @@ impl Drop for Session {
     }
 }
 
+#[cfg(feature = "terrain")]
+pub fn squeeze_counts() -> (u64, u64) {
+    let totals = TOTALS.lock();
+    (totals.squeezed, totals.squeeze_checked)
+}
+
 pub fn status() -> String {
     let Totals {
         active,
@@ -396,6 +431,7 @@ pub fn status() -> String {
         checked_values,
         late,
         failures,
+        ..
     } = *TOTALS.lock();
     format!(
         "SPE  {active} workers | {completed} slabs {ready} ready {checked} checked\n\

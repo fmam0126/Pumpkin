@@ -33,6 +33,14 @@ impl Noise {
     pub const fn new(sampler: DoublePerlinNoiseSampler, data: &'static NoiseData) -> Self {
         Self { sampler, data }
     }
+
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(super) fn cave_grid<'a>(
+        &'a self,
+        volume: &'a DensityVolume,
+    ) -> Option<crate::generation::noise::spe::CaveGrid<'a>> {
+        crate::generation::noise::spe::cave_grid(self.data, &self.sampler, volume)
+    }
 }
 
 impl NoiseFunctionComponentRange for Noise {
@@ -59,7 +67,10 @@ impl StaticIndependentChunkNoiseFunctionComponentImpl for Noise {
     fn sample_volume(&self, buffer: &mut [f32], volume: &DensityVolume) {
         buffer.fill(0.0);
         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
-        if crate::generation::noise::spe::sample_caves(self.data, &self.sampler, volume, buffer) {
+        if let Some(run) = crate::generation::noise::spe::SAMPLE_CAVES.get()
+            && let Some(grid) = self.cave_grid(volume)
+            && run(&grid, buffer)
+        {
             return;
         }
         self.sampler

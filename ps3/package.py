@@ -17,12 +17,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--spe", action="store_true", help="Package the SPE palette test")
-    experiment.add_argument("--density", action="store_true", help="Package the SPE terrain test")
-    experiment.add_argument("--terrain", action="store_true", help="Package the five-worker SPE terrain test")
+    experiment.add_argument("--density", action="store_true", help="Package the standalone SPE interpolation test")
+    experiment.add_argument("--terrain", action="store_true", help="Package the server with SPE terrain workers")
     args = parser.parse_args()
     if args.terrain:
-        dist, title_id, version = DIST / "terrain-109", "PMGN32607", "01.09"
-        title, filename = "Pumpkin - Terrain 1.09", "Pumpkin-Terrain-109.pkg"
+        dist, title_id, version = DIST / "terrain-110", "PMGN32608", "01.10"
+        title, filename = "Pumpkin - Terrain 1.10", "Pumpkin-Terrain-110.pkg"
     elif args.density:
         dist, title_id, version = DIST / "density", "PMDN32604", "01.05"
         title, filename = "Pumpkin - Density Test", "Pumpkin-Density.pkg"

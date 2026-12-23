@@ -119,7 +119,8 @@ pub mod spe {
     use super::{DensityVolume, Range};
 
     pub type Fill<'a> = dyn Fn(&mut [f32], Range<usize>) + 'a;
-    type Interpolate = fn(&DensityVolume, &DensityVolume, &[f32], &mut [f32], &Fill<'_>) -> bool;
+    type Interpolate =
+        fn(&DensityVolume, &DensityVolume, &[f32], &mut [f32], &Fill<'_>, bool) -> bool;
 
     /// The PS3 runtime may handle a whole volume, using the same CPU loop for any remaining cells.
     pub static INTERPOLATE: std::sync::OnceLock<Interpolate> = std::sync::OnceLock::new();
@@ -164,11 +165,32 @@ impl Interpolated {
             && volume.min_block_z.rem_euclid(self.cell_size_xz) == 0
     }
 
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    pub(super) fn sample_squeezed(
+        &self,
+        stack: &mut [ChunkNoiseFunctionComponent],
+        buffer: &mut [f32],
+        volume: &DensityVolume,
+        op: &pumpkin_data::noise_router::UnaryData,
+    ) -> bool {
+        if !volume.is_block_step()
+            || self.is_cell_aligned(volume)
+            || spe::INTERPOLATE.get().is_none()
+        {
+            return false;
+        }
+        self.sample_with_block_step(stack, buffer, volume, Some(op));
+        true
+    }
+
     fn sample_with_block_step(
         &self,
         component_stack: &mut [ChunkNoiseFunctionComponent],
         buffer: &mut [f32],
         volume: &DensityVolume,
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))] squeeze: Option<
+            &pumpkin_data::noise_router::UnaryData,
+        >,
     ) {
         let min_cell_x = volume.min_block_x.div_euclid(self.cell_size_xz);
         let min_cell_y = volume.min_block_y.div_euclid(self.cell_size_y);
@@ -206,20 +228,40 @@ impl Interpolated {
 
         #[cfg(target_vendor = "ps3")]
         let started = std::time::Instant::now();
-        let fill = |buffer: &mut [f32], range| {
+        let fill = |buffer: &mut [f32], Range { start, end }| {
             self.fill_cells(
                 buffer,
                 volume,
                 &cell_volume,
                 &corners,
                 [cell_count_x, cell_count_y],
-                range,
+                start..end,
             );
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
+            if let Some(op) = squeeze {
+                // A rejected or late slab takes the same transform exactly
+                // once. Partial boundary cells can start outside the volume.
+                let offset = |z| {
+                    let plane = (cell_volume.block_z(z) - volume.min_block_z)
+                        .clamp(0, volume.size_z as i32);
+                    plane as usize * volume.size_x * volume.size_y
+                };
+                for value in &mut buffer[offset(start)..offset(end)] {
+                    *value = op.apply_density(*value);
+                }
+            }
         };
         #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
-        let handled = spe::INTERPOLATE
-            .get()
-            .is_some_and(|run| run(volume, &cell_volume, &corners, buffer, &fill));
+        let handled = spe::INTERPOLATE.get().is_some_and(|run| {
+            run(
+                volume,
+                &cell_volume,
+                &corners,
+                buffer,
+                &fill,
+                squeeze.is_some(),
+            )
+        });
         #[cfg(not(all(target_vendor = "ps3", feature = "ps3-density")))]
         let handled = false;
         if !handled {
@@ -389,7 +431,13 @@ impl MutableChunkNoiseFunctionComponentImpl for Interpolated {
                 volume,
             );
         } else if volume.is_block_step() {
-            self.sample_with_block_step(component_stack, buffer, volume);
+            self.sample_with_block_step(
+                component_stack,
+                buffer,
+                volume,
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
+                None,
+            );
         } else {
             let block_volume = DensityVolume::with_block_step(
                 volume.size_x * volume.step_block_x as usize,
@@ -400,7 +448,13 @@ impl MutableChunkNoiseFunctionComponentImpl for Interpolated {
                 volume.min_block_z,
             );
             let mut blocks = DensityBuffer::acquire(&block_volume);
-            self.sample_with_block_step(component_stack, &mut blocks, &block_volume);
+            self.sample_with_block_step(
+                component_stack,
+                &mut blocks,
+                &block_volume,
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-density"))]
+                None,
+            );
             for z in 0..volume.size_z {
                 for x in 0..volume.size_x {
                     for y in 0..volume.size_y {
