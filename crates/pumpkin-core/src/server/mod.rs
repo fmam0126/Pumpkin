@@ -37,7 +37,7 @@ use pumpkin_world::world_info::data_files::read_world_gen_settings;
 use tracing::{debug, error, info, warn};
 
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
-use pumpkin_protocol::java::client::play::{CChangeDifficulty, CTabList};
+use pumpkin_protocol::java::client::play::{CChangeDifficulty, CRecipeBookAdd, CTabList};
 use pumpkin_protocol::{ClientPacket, java::client::config::CPluginMessage};
 use pumpkin_util::Difficulty;
 use pumpkin_util::GameMode;
@@ -128,6 +128,8 @@ pub struct Server {
     /// Assigns unique IDs to containers.
     container_id: AtomicU32,
     pub recipe_manager: Arc<recipe::RecipeManager>,
+    #[cfg(target_vendor = "ps3")]
+    vanilla_recipe_book: Option<bytes::Bytes>,
     pub datapack_manager: Arc<crate::data::datapack::DatapackManager>,
     game_test_state: server_test_manager::GameTestServerState,
     game_test_driver: server_test_manager::GameTestDriver,
@@ -366,6 +368,18 @@ impl Server {
         );
 
         let server = Self {
+            // Building the static recipe list on the single PS3 network worker
+            // would stall the first chunk batch after the position sync.
+            #[cfg(target_vendor = "ps3")]
+            vanilla_recipe_book: if advanced_config.recipe.send_recipes {
+                crate::net::java::JavaClient::serialize_packet_for_version(
+                    &CRecipeBookAdd::new(true, &[]),
+                    pumpkin_data::packet::CURRENT_MC_VERSION,
+                )
+                .ok()
+            } else {
+                None
+            },
             basic_config,
             advanced_config,
             telemetry_config,
@@ -1767,6 +1781,20 @@ impl Server {
 
     pub const fn get_status(&self) -> &std::sync::Mutex<CachedStatus> {
         &self.listing
+    }
+
+    pub(crate) fn initial_recipe_book(
+        &self,
+        client: &crate::net::java::JavaClient,
+    ) -> Result<bytes::Bytes, pumpkin_protocol::ser::WritingError> {
+        let recipes = self.recipe_manager.get_dynamic_recipes_internal();
+        #[cfg(target_vendor = "ps3")]
+        if recipes.is_empty()
+            && let Some(book) = &self.vanilla_recipe_book
+        {
+            return Ok(book.clone());
+        }
+        client.serialize_packet(&CRecipeBookAdd::new(true, &recipes))
     }
 
     async fn get_or_init_key_store(&self) -> &Arc<KeyStore> {

@@ -72,13 +72,18 @@ unsafe extern "C" fn sched_getaffinity(_: i32, len: usize, mask: *mut usize) -> 
     0
 }
 
-fn monotonic() -> Duration {
+fn timebase_frequency() -> u64 {
     static HZ: AtomicU64 = AtomicU64::new(0);
     let mut hz = HZ.load(Ordering::Relaxed);
     if hz == 0 {
         hz = unsafe { raw::sys_time_get_timebase_frequency() };
         HZ.store(hz, Ordering::Relaxed);
     }
+    hz
+}
+
+fn monotonic() -> Duration {
+    let hz = timebase_frequency();
     let ticks = syscalls::sys_time_get_timebase();
     Duration::new(ticks / hz, ((ticks % hz) * 1_000_000_000 / hz) as u32)
 }

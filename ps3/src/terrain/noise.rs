@@ -379,19 +379,19 @@ pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut
 fn finish_grid(
     worker: &mut NoiseWorker,
     target: &mut [f32],
-    plane: usize,
+    stride: usize,
     fill: impl Fn(&mut [f32], usize, usize),
 ) {
     let name = worker.meter.name;
-    // Work backwards while the SPE finishes. Each plane is independent,
-    // and the untouched prefix is still zero for add_to_volume.
-    let mut remaining = target.len() / plane;
+    // Each step covers one independent plane or column. Working backwards
+    // leaves the untouched prefix zeroed for add_to_volume.
+    let mut remaining = target.len() / stride;
     while remaining > 1 && !worker.poll() && worker.active {
         remaining -= 1;
-        let offset = remaining * plane;
-        fill(&mut target[offset..offset + plane], remaining, 1);
+        let offset = remaining * stride;
+        fill(&mut target[offset..offset + stride], remaining, 1);
     }
-    let end = remaining * plane;
+    let end = remaining * stride;
     if !worker.finish(|data, check| {
         if check {
             fill(&mut target[..end], 0, remaining);
@@ -468,11 +468,13 @@ fn supported(job: &CaveGrid<'_>) -> bool {
         && SHORT_STACK + job.first_page + job.pages <= CACHE_PAGES
 }
 
-fn fill_cave(job: &CaveGrid<'_>, dst: &mut [f32], start: usize, count: usize) {
+fn fill_cave(job: &CaveGrid<'_>, dst: &mut [f32], [x, z]: [usize; 2], planes: usize) {
     let v = job.volume;
     let region = DensityVolume {
-        min_block_z: v.block_z(start),
-        size_z: count,
+        min_block_x: v.block_x(x),
+        min_block_z: v.block_z(z),
+        size_x: dst.len() / (planes * v.size_y),
+        size_z: planes,
         ..*v
     };
     job.sampler
@@ -510,7 +512,7 @@ pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> 
     for (job, output) in jobs[next..].iter().zip(&mut outputs[next..]) {
         output.fill(0.0);
         if !caves(job, output) {
-            fill_cave(job, output, 0, GRID);
+            fill_cave(job, output, [0, 0], GRID);
         }
     }
     for (mut worker, (job, output)) in pending.into_iter().flatten().zip(jobs.iter().zip(outputs)) {
@@ -520,7 +522,7 @@ pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> 
             output,
             GRID * job.volume.size_y,
             |dst, z, count| {
-                fill_cave(job, dst, z, count);
+                fill_cave(job, dst, [0, z], count);
             },
         );
     }
@@ -535,36 +537,39 @@ pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
         return false;
     }
     let plane = GRID * job.volume.size_y;
-    let pending = std::array::from_fn::<_, NOISE_WORKERS, _>(|i| {
-        let mut worker = NOISE[i].try_lock().ok()?;
+    let mut split = 0;
+    let pending = NOISE.each_ref().map(|slot| {
+        let mut worker = slot.try_lock().ok()?;
         if !worker.available() {
             return None;
         }
-        let arg = prepare_caves(job, &mut worker.input, i * CAVE_PLANES, CAVE_PLANES)?;
-        worker
-            .submit_noise(arg, &CAVE_STATS, job.field, CAVE_PLANES * plane)
-            .then_some(worker)
+        let arg = prepare_caves(job, &mut worker.input, split, CAVE_PLANES)?;
+        if !worker.submit_noise(arg, &CAVE_STATS, job.field, CAVE_PLANES * plane) {
+            return None;
+        }
+        split += CAVE_PLANES;
+        Some(worker)
     });
-    if pending.iter().all(Option::is_none) {
+    if split == 0 {
         return false;
     }
 
-    let split = NOISE_WORKERS * CAVE_PLANES;
+    // Fill all unassigned planes before taking work back from either SPE.
     let (bands, tail) = buffer.split_at_mut(split * plane);
-    fill_cave(job, tail, split, GRID - split);
-    for (i, (band, worker)) in bands
+    fill_cave(job, tail, [0, split], GRID - split);
+    for (i, (band, mut worker)) in bands
         .chunks_exact_mut(plane * CAVE_PLANES)
-        .zip(pending)
+        .zip(pending.into_iter().flatten())
         .enumerate()
     {
-        let offset = i * CAVE_PLANES;
-        if let Some(mut worker) = worker {
-            finish_grid(&mut worker, band, plane, |dst, z, count| {
-                fill_cave(job, dst, offset + z, count)
-            });
-        } else {
-            fill_cave(job, band, offset, CAVE_PLANES);
-        }
+        // A pending reply costs one PPU column per poll. A final fallback
+        // or verification can cover a prefix spanning both planes.
+        finish_grid(&mut worker, band, job.volume.size_y, |dst, col, _| {
+            let z = i * CAVE_PLANES + col / GRID;
+            for (row, slice) in dst.chunks_mut(plane).enumerate() {
+                fill_cave(job, slice, [col % GRID, z + row], 1);
+            }
+        });
     }
     true
 }

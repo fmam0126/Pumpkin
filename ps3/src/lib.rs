@@ -93,6 +93,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
             address.port()
         );
     }
+    // Otherwise the first join message parses every locale on the network worker.
+    std::sync::LazyLock::force(&pumpkin_util::translation::TRANSLATIONS);
     #[cfg(any(feature = "spe", feature = "density"))]
     let _spe = spe::start();
     rayon::ThreadPoolBuilder::new()

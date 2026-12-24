@@ -50,7 +50,9 @@ fn index() -> usize {
     THREADS
         .iter()
         .position(|t| {
-            let range = t.stack.load(Acquire);
+            // Each worker reads its own registration. Slot reuse synchronizes
+            // in register(), so unrelated stack ranges need no acquire barrier.
+            let range = t.stack.load(Relaxed);
             sp.wrapping_sub((range >> 32) as u32) < range as u32
         })
         .unwrap_or_else(|| {
@@ -151,8 +153,29 @@ extern "C" fn pthread_key_delete(key: u32) -> i32 {
     0
 }
 
+// Yielding to another runnable worker can keep both PPU contexts busy
+// indefinitely. Align brief sleeps to the same timebase on every thread.
+// At 79.8 MHz this leaves up to 1.23 ms free every 13.14 ms.
+const PERIOD_TICKS: u64 = 1 << 20;
+const IDLE_TICKS: u64 = PERIOD_TICKS * 3 / 32;
+const YIELD_US: u64 = 500;
+
+#[inline(always)]
+fn cooperate(min_us: u64) {
+    let phase = syscalls::sys_time_get_timebase() & (PERIOD_TICKS - 1);
+    if phase < IDLE_TICKS {
+        let remaining = ((IDLE_TICKS - phase) * 1_000_000).div_ceil(super::timebase_frequency());
+        syscalls::sys_timer_usleep(remaining.max(min_us));
+    } else if min_us != 0 {
+        syscalls::sys_timer_usleep(min_us);
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
+    // CPU-bound jobs look up thread-local state even when they never yield.
+    // Keep this path free of allocation, locks and recursive TLS access.
+    cooperate(0);
     current().values[key as usize].load(Relaxed)
 }
 
@@ -169,7 +192,7 @@ pub(super) extern "C" fn pthread_self() -> u64 {
 
 #[unsafe(no_mangle)]
 extern "C" fn sched_yield() -> i32 {
-    unsafe { raw::sys_ppu_thread_yield() };
+    cooperate(YIELD_US);
     0
 }
 

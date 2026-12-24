@@ -101,6 +101,19 @@ blocking threads. Rayon uses one global worker plus dedicated workers for
 simulation (one), compute (one), chunk I/O (one) and generation (two).
 The background stronghold search runs on its own thread.
 
+Pumpkin loads console translations at startup so the first join message
+doesn't parse every locale on the network thread. When recipe sending is
+enabled, it also serializes the vanilla recipe book once at startup.
+This keeps about 80 KiB of packet data in memory. If custom recipes are
+active, Pumpkin builds the packet from the current list instead.
+
+When both PPU hardware threads are busy, yielding can pass the CPU
+straight to another busy worker. The PS3 thread layer sleeps for at
+least 0.5 ms on a yield. Workers also check the timebase at thread-local
+lookups and sleep through the remainder of a shared idle window (up to
+1.23 ms every 13.14 ms). This can increase elapsed tick times under
+load. The tick rate, chunk limits and SPE timeouts stay the same.
+
 The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
 executable size. The desktop profile is unchanged.
@@ -208,8 +221,13 @@ for all bands in `verify`. The PPU still coordinates the density graph,
 blends the fields and handles ore, pressure, fluid choice, surface rules
 and every world write. Unsupported grids and busy workers use the PPU path.
 
-If a noise reply is pending, the PPU computes a plane from the end of the
-band before checking again. Only the untouched prefix can use the reply.
+When a cave grid is split between workers, each available raw SPE gets two
+consecutive Z planes. The PPU computes all unassigned planes first. If an
+SPE is still working, the PPU takes one vertical column at a time from the
+end of that band and checks again after each column. Whole-field jobs and
+limit noise still use plane-sized steps. Only the untouched prefix can use
+the reply.
+
 A fully late result is discarded. Its buffers stay reserved until the
 matching reply. If a later job finds the reply still missing after
 100 ms, Pumpkin clears the worker's checks. Its next usable results must
