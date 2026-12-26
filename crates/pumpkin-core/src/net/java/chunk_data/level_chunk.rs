@@ -16,6 +16,7 @@ use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::chunk::palette::{
     BlockPalette, NetworkPalette, NetworkSerialization, SectionBiomePalette,
 };
+use std::borrow::Borrow;
 use std::io::Write;
 
 /// Sent by the server to provide the client with the full data for a chunk.
@@ -69,7 +70,7 @@ impl ClientPacket for CChunkData<'_> {
 impl CChunkData<'_> {
     pub(in crate::net) fn write_with_biomes(
         chunk: &ChunkData,
-        mut biomes: impl Iterator<Item = NetworkSerialization<u8>>,
+        mut biomes: impl Iterator<Item = impl Borrow<NetworkSerialization<u8>>>,
         has_skylight: bool,
         mut write: impl Write,
         version: JavaMinecraftVersion,
@@ -109,12 +110,12 @@ impl CChunkData<'_> {
             for (section_index, block_palette) in block_sections.iter().enumerate() {
                 sections_buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
                 sections_buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
-                write_palette(&mut sections_buf, block_palette.convert_network())?;
+                write_palette(&mut sections_buf, &block_palette.convert_network())?;
 
                 let biome = biomes.next().ok_or_else(|| {
                     WritingError::Message(format!("no upscaled biomes for section {section_index}"))
                 })?;
-                write_palette(&mut sections_buf, biome)?;
+                write_palette(&mut sections_buf, biome.borrow())?;
             }
             for mut trial in trials {
                 if trial.is_active(&block_sections, chunk.section.min_y) {
@@ -263,11 +264,11 @@ fn write_entry(
 /// One paletted container: bits per entry, palette, then the packed longs without a length.
 fn write_palette<V: Copy + Into<VarInt>>(
     buf: &mut Vec<u8>,
-    network: NetworkSerialization<V>,
+    network: &NetworkSerialization<V>,
 ) -> Result<(), WritingError> {
     buf.write_u8(network.bits_per_entry)?;
-    match network.palette {
-        NetworkPalette::Single(registry_id) => buf.write_var_int(&registry_id.into())?,
+    match &network.palette {
+        NetworkPalette::Single(registry_id) => buf.write_var_int(&(*registry_id).into())?,
         NetworkPalette::Indirect(palette) => {
             buf.write_var_int(&palette.len().try_into().map_err(|_| {
                 WritingError::Message(format!(
@@ -275,7 +276,7 @@ fn write_palette<V: Copy + Into<VarInt>>(
                     palette.len()
                 ))
             })?)?;
-            for registry_id in &palette {
+            for registry_id in palette {
                 buf.write_var_int(&(*registry_id).into())?;
             }
         }

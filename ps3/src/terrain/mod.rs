@@ -62,6 +62,11 @@ impl Kernels {
             for slot in &NOISE {
                 let mut worker = slot.lock().unwrap_or_else(|e| e.into_inner());
                 worker.start(NOISE_CODE, verify);
+                if worker.active
+                    && let Err(reason) = noise::test_limit(&mut worker)
+                {
+                    worker.disable(reason);
+                }
             }
             if NOISE_STATS.totals.lock().active > 0 {
                 let _ = SAMPLE_NOISE.set(noise::sample);

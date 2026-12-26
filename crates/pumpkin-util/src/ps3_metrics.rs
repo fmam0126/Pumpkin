@@ -7,6 +7,8 @@ use std::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(5);
+// Leave room for catch-up ticks. Never grow the sample indefinitely during a sprint.
+const MAX_TICK_SAMPLES: usize = 256;
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
 #[derive(Default)]
@@ -103,11 +105,30 @@ pub struct Storage {
 }
 
 #[derive(Default)]
+pub struct WorldTiming {
+    pub poi: Duration,
+    pub packets: Duration,
+    pub activation: Duration,
+    pub environment: Duration,
+    pub lighting: Duration,
+    pub chunks: Duration,
+    pub players: Duration,
+    pub entities: Duration,
+    pub tracking: Duration,
+    pub block_entities: Duration,
+    pub notify: Duration,
+}
+
+#[derive(Default)]
 pub struct Sample {
     pub elapsed: Duration,
     pub ticks: u32,
     tick_time: Duration,
     pub max_tick: Duration,
+    pub peak_world: WorldTiming,
+    pub over_50_ms: u32,
+    pub over_100_ms: u32,
+    pub tick_us: Vec<u32>,
     pub generation: Generation,
     pub storage: Storage,
     pub chunks: usize,
@@ -125,31 +146,64 @@ impl Sample {
         self.tick_time.checked_div(self.ticks)
     }
 
-    fn tick(&mut self, duration: Duration) {
+    /// Nearest-rank percentiles, omitted when the window could not hold every tick.
+    pub fn percentiles(&mut self) -> Option<(u32, u32)> {
+        let n = self.tick_us.len();
+        if n == 0 || n != self.ticks as usize {
+            return None;
+        }
+        self.tick_us.sort_unstable();
+        let at = |rank: usize| self.tick_us[(n * rank).div_ceil(100) - 1];
+        Some((at(95), at(99)))
+    }
+
+    fn tick(&mut self, duration: Duration, world: WorldTiming) {
         self.ticks += 1;
         self.tick_time += duration;
-        self.max_tick = self.max_tick.max(duration);
+        self.over_50_ms += u32::from(duration > Duration::from_millis(50));
+        self.over_100_ms += u32::from(duration > Duration::from_millis(100));
+        if self.tick_us.len() < MAX_TICK_SAMPLES {
+            self.tick_us
+                .push(u32::try_from(duration.as_micros()).unwrap_or(u32::MAX));
+        }
+        if duration > self.max_tick {
+            self.max_tick = duration;
+            self.peak_world = world;
+        }
     }
 }
 
 struct Window {
     since: Instant,
     sample: Sample,
+    // The console can rotate the window between world completion and record_tick.
+    pending: WorldTiming,
 }
 
 impl Window {
+    fn tick(&mut self, duration: Duration) {
+        self.sample.tick(duration, mem::take(&mut self.pending));
+    }
+
     fn take(&mut self, now: Instant) -> Option<Sample> {
         let elapsed = now.duration_since(self.since);
         if elapsed < INTERVAL {
             return None;
         }
         self.since = now;
-        let mut sample = mem::take(&mut self.sample);
+        let mut sample = mem::replace(&mut self.sample, new_sample());
         // The scheduler sleeps when nothing changes. Keep its last snapshot
         // while resetting the actual work done during this interval.
         self.sample.storage.retained = sample.storage.retained;
         sample.elapsed = elapsed;
         Some(sample)
+    }
+}
+
+fn new_sample() -> Sample {
+    Sample {
+        tick_us: Vec::with_capacity(MAX_TICK_SAMPLES),
+        ..Sample::default()
     }
 }
 
@@ -160,13 +214,21 @@ fn window() -> MutexGuard<'static, Option<Window>> {
 pub fn start(since: Instant) {
     *window() = Some(Window {
         since,
-        sample: Sample::default(),
+        sample: new_sample(),
+        pending: WorldTiming::default(),
     });
+}
+
+// The PS3 port runs a single overworld on its simulation worker.
+pub fn record_world(timing: WorldTiming) {
+    if let Some(window) = window().as_mut() {
+        window.pending = timing;
+    }
 }
 
 pub fn record_tick(duration: Duration) {
     if let Some(window) = window().as_mut() {
-        window.sample.tick(duration);
+        window.tick(duration);
     }
 }
 
@@ -199,16 +261,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peak_follows_the_completed_tick_across_sample_boundaries() {
+        let start = Instant::now();
+        let mut window = Window {
+            since: start,
+            sample: new_sample(),
+            pending: WorldTiming::default(),
+        };
+        window.tick(Duration::from_millis(20));
+        window.pending.players = Duration::from_millis(40);
+        let first = window.take(start + INTERVAL).unwrap();
+        assert_eq!(first.peak_world.players, Duration::ZERO);
+        for ms in (1..=100).rev() {
+            window.tick(Duration::from_millis(ms));
+        }
+        let mut second = window.take(start + INTERVAL * 2).unwrap();
+        assert_eq!(second.peak_world.players, Duration::from_millis(40));
+        assert_eq!(second.percentiles(), Some((95_000, 99_000)));
+        assert_eq!((second.over_50_ms, second.over_100_ms), (50, 0));
+        for _ in 0..=MAX_TICK_SAMPLES {
+            window.tick(Duration::from_millis(101));
+        }
+        let mut sprint = window.take(start + INTERVAL * 3).unwrap();
+        assert_eq!(sprint.percentiles(), None);
+        assert_eq!(sprint.over_100_ms, sprint.ticks);
+        assert_eq!(sprint.peak_world.players, Duration::ZERO);
+    }
+
+    #[test]
     fn late_poll_uses_wall_time_and_resets_the_entire_window() {
         let start = Instant::now();
         let mut window = Window {
             since: start,
             sample: Sample::default(),
+            pending: WorldTiming::default(),
         };
-        window.sample.tick(Duration::from_millis(80));
+        window.tick(Duration::from_millis(80));
         assert!(window.take(start + Duration::from_secs(4)).is_none());
-        window.sample.tick(Duration::from_millis(10));
-        window.sample.tick(Duration::from_millis(30));
+        window.tick(Duration::from_millis(10));
+        window.tick(Duration::from_millis(30));
         window.sample.storage.retained.holders = 17;
         window.sample.storage.staged = 3;
         window.sample.storage.flush.record(Duration::from_millis(5));

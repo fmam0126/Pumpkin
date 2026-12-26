@@ -92,7 +92,7 @@ impl Lane {
                 self.input[i + 1] = f32::from_bits(bits + 5);
             }
         }
-        let output = self.test_slab()?;
+        let output = self.test_slab(1)?;
         for z in 0..CELL_XZ {
             for x in 0..WIDTH {
                 for y in 0..CELL_Y {
@@ -106,17 +106,26 @@ impl Lane {
         // Negative slopes in all three directions preserve -0.0 at the origin.
         self.input.fill(-1.0);
         self.input[0] = -0.0;
-        if self.test_slab()?[0].to_bits() != (-0.0_f32).to_bits() {
+        if self.test_slab(1)?[0].to_bits() != (-0.0_f32).to_bits() {
             return Err("density signed zero check failed".into());
+        }
+        // Exercise the separate squeeze loop before the first terrain job.
+        self.input.fill(2.0);
+        let clamped = 0.5_f32 - 1.0 / 24.0;
+        if self.test_slab(1 | SQUEEZE)?[..WIDTH * CELL_XZ * CELL_Y]
+            .iter()
+            .any(|value| value.to_bits() != clamped.to_bits())
+        {
+            return Err("density squeeze check failed".into());
         }
         self.verify = verify;
         self.active = true;
         Ok(())
     }
 
-    fn test_slab(&mut self) -> Result<&[f32; OUTPUT_FLOATS], &'static str> {
+    fn test_slab(&mut self, command: u8) -> Result<&[f32; OUTPUT_FLOATS], &'static str> {
         let mailbox = self.mailbox.as_mut().ok_or("missing mailbox")?;
-        if !mailbox.submit(1) {
+        if !mailbox.submit(command) {
             return Err("startup mailbox unavailable");
         }
         mailbox.collect(STARTUP_TIMEOUT)?;
@@ -175,19 +184,11 @@ impl Lane {
 
     fn finish(
         &mut self,
-        slab: usize,
-        size: usize,
-        buffer: &mut [f32],
-        fill: &Fill<'_>,
+        target: &mut [f32],
+        first: Result<bool, &'static str>,
+        check: bool,
         squeeze: bool,
     ) {
-        let first = self.poll();
-        let ready = first == Ok(true);
-        let check = !self.checked[usize::from(squeeze)] || self.verify || !ready;
-        if check {
-            fill(buffer, slab..slab + 1);
-        }
-        // Race a late SPE against the PPU's own computation, never spin on it.
         match first.and_then(|done| if done { Ok(true) } else { self.poll() }) {
             Ok(true) => {}
             Ok(false) => {
@@ -203,7 +204,7 @@ impl Lane {
         // SAFETY: the matching reply completed all PUTs. The lane lock
         // excludes another submit while we check or copy the slab.
         let output = unsafe { &*self.output.get() };
-        let target = &mut buffer[slab * size..(slab + 1) * size];
+        let size = target.len();
         if check {
             if let Some(i) = target
                 .iter()
@@ -224,7 +225,7 @@ impl Lane {
         }
         let mut totals = TOTALS.lock();
         totals.completed += 1;
-        totals.ready += u64::from(ready);
+        totals.ready += u64::from(first == Ok(true));
         if check {
             totals.checked += 1;
             totals.checked_values += size as u64;
@@ -297,8 +298,26 @@ fn interpolate(
         return false;
     }
     fill(buffer, pending..SLABS);
+    // Let both SPEs run while the PPU computes any required references.
+    // A missing reply still gets exactly one more poll, with no waiting.
+    let mut replies = [(Ok(false), false); LANES];
+    for (slab, lane) in jobs.iter().flatten().enumerate() {
+        let first = lane.poll();
+        let check = first != Ok(true) || lane.verify || !lane.checked[usize::from(squeeze)];
+        if check {
+            fill(buffer, slab..slab + 1);
+        }
+        replies[slab] = (first, check);
+    }
+    let size = WIDTH * CELL_XZ * height;
     for (slab, mut lane) in jobs.into_iter().flatten().enumerate() {
-        lane.finish(slab, WIDTH * CELL_XZ * height, buffer, fill, squeeze);
+        let (first, check) = replies[slab];
+        lane.finish(
+            &mut buffer[slab * size..(slab + 1) * size],
+            first,
+            check,
+            squeeze,
+        );
     }
     true
 }

@@ -1,3 +1,5 @@
+#[cfg(any(test, target_vendor = "ps3"))]
+use std::sync::Arc;
 use std::sync::PoisonError;
 
 use dashmap::DashMap;
@@ -107,60 +109,46 @@ pub struct CachedChunkBiomeResolver {
 pub(crate) struct PreparedBiomes {
     seed: i64,
     grid: Box<[u8]>,
-    packets: Vec<crate::chunk::palette::NetworkSerialization<u8>>,
+    packets: Arc<[crate::chunk::palette::NetworkSerialization<u8>]>,
 }
 
 #[cfg(any(test, target_vendor = "ps3"))]
 impl CachedChunkBiomeResolver {
-    fn pack(&self) -> Vec<crate::chunk::palette::NetworkSerialization<u8>> {
+    fn pack(&self) -> Arc<[crate::chunk::palette::NetworkSerialization<u8>]> {
         let count = (self.y_size - 2 * MARGIN as usize) / QUART_PER_SECTION;
         (0..count)
             .map(|index| self.fill_section(index).convert_network())
             .collect()
     }
 
-    // Disk reads can publish an entire batch in one tick. Expand the biome
-    // palettes on the load worker and retain only their packed representation.
-    pub(crate) fn prepare(
-        chunk: &ChunkData,
-        loaded: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
-        seed: i64,
-    ) {
-        let resolver = Self::new(chunk, loaded, seed);
-        let packets = resolver.pack();
-        *chunk
-            .section
-            .prepared_biomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(PreparedBiomes {
-            seed,
-            grid: resolver.noise_biomes,
-            packets,
-        });
-    }
-
+    /// Shares one packed snapshot per chunk across workers and successive player sends.
     #[must_use]
     pub fn network_sections(
         chunk: &ChunkData,
         loaded: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
         seed: i64,
-    ) -> Vec<crate::chunk::palette::NetworkSerialization<u8>> {
-        let ready = chunk
-            .section
-            .prepared_biomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+    ) -> Arc<[crate::chunk::palette::NetworkSerialization<u8>]> {
         let grid = Self::read_grid(chunk, loaded);
+        let cache = &chunk.section.prepared_biomes;
         // This includes all eight neighbors. A live edit or previously missing
         // palette invalidates the result even if the same chunk is still loaded.
-        if let Some(ready) = ready
+        if let Some(ready) = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
             && ready.seed == seed
             && ready.grid == grid
         {
-            return ready.packets;
+            return ready.packets.clone();
         }
-        Self::from_grid(chunk, grid, seed).pack()
+        let resolver = Self::from_grid(chunk, grid, seed);
+        let packets = resolver.pack();
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedBiomes {
+            seed,
+            grid: resolver.noise_biomes,
+            packets: packets.clone(),
+        });
+        packets
     }
 }
 
@@ -458,7 +446,12 @@ mod tests {
         loaded.retain(|p, _| p.x < pos.x);
         let actual = CachedChunkBiomeResolver::new(&saved, &loaded, 17);
         assert_eq!(actual.noise_biomes, expected.noise_biomes);
-        CachedChunkBiomeResolver::prepare(&saved, &loaded, 17);
+        let first = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 17);
+        let second = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 17);
+        assert!(Arc::ptr_eq(&first, &second));
+        let other_seed = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 18);
+        assert!(!Arc::ptr_eq(&first, &other_seed));
+        let original = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 17);
         let live = ChunkData::empty_sync(pos.x + 1, pos.y);
         live.section.biome_sections.write().unwrap()[0] =
             BiomePalette::Homogeneous(Biome::OCEAN.id);
@@ -466,6 +459,7 @@ mod tests {
         let changed = CachedChunkBiomeResolver::new(&saved, &loaded, 17);
         assert_eq!(changed.noise_biome(SIZE - 1, 1, 2), Biome::OCEAN.id);
         let packets = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 17);
+        assert!(!Arc::ptr_eq(&original, &packets));
         assert!(
             matches!(&packets[0].palette, crate::chunk::palette::NetworkPalette::Indirect(p)
             if p.contains(&Biome::OCEAN.id) && !p.contains(&Biome::DESERT.id))

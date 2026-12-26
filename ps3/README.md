@@ -3,7 +3,7 @@
 This builds the existing Pumpkin dedicated server for the Cell PPU. The PS3
 window shows the server log. Join from a separate Java Edition client to play.
 
-[Terrain 1.13](#optional-spe-terrain-experiment) builds Pumpkin
+[Terrain 1.14](#optional-spe-terrain-experiment) builds Pumpkin
 [0.3.1+26.4.1-26.70](https://github.com/Pumpkin-MC/Pumpkin/commit/07c5eb107981e8d8128d55bffa96ed9d1b480b6d)
 for **Java Edition 26.4.1** (protocol 779). Use `--terrain` for the new
 title and save directory. The other build variants reuse their old save
@@ -64,7 +64,14 @@ go to the local TTY. They stay on the console or in RPCS3's `TTY.log`.
   and average and longest tick work in milliseconds. The normal target is
   20 TPS, or 50 ms per tick. Sleep counts towards elapsed time only.
   Catch-up can briefly exceed 20 TPS. A stall can leave a window with no
-  completed ticks.
+  completed ticks. The wide display also shows p99 and the count of ticks
+  over 50 ms. A p99 of 40 ms means at least 99% of ticks took 40 ms or less.
+- In the TTY, **PPU >50 ms** counts ticks over 50 and 100 ms. It also
+  reports p95 and p99 in microseconds for the current window, using
+  nearest ranks. A window with no ticks or more than 256 ticks omits
+  the percentiles. **PHASE peak us** breaks down world work during
+  the longest tick in that window. It excludes work outside the measured
+  phases. Use individual tick times for a whole-run percentile.
 - **MEM** shows live and reserved Rust heap memory, then free PS3 user
   memory, in MiB. A failed firmware query shows `n/a`. These snapshots
   can miss brief peaks.
@@ -115,6 +122,10 @@ active, Pumpkin builds the packet from the current list instead.
 Startup also builds the 256 KiB sine table so the first mob to move after
 reloading a world can use it immediately.
 
+On login the PS3 checks hidden recipe leaves against existing advancement
+progress. It waits until a criterion needs tracking before allocating
+an empty progress record. Completed recipes still update the tree.
+
 When both PPU hardware threads are busy, yielding can pass the CPU
 straight to another busy worker. The PS3 thread layer sleeps for at
 least 0.5 ms on a yield. Threads check a shared idle window every time
@@ -130,12 +141,14 @@ with PPU fallback. Tick rate and chunk limits stay the same.
 
 The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 `pumpkin-core`, `pumpkin-protocol` and `pumpkin-ps3`. The other crates keep
-`z` to limit executable size. The desktop profile is unchanged.
+`z` to limit executable size. Compiling `pumpkin-core` as a single codegen
+unit takes longer but leaves more memory free on the PS3. The desktop
+profile is unchanged.
 
 ### Optional SPE terrain experiment
 
-**Pumpkin - Terrain 1.13** (`PMGN32611`) uses `/dev_hdd0/data/PUMPKN113`.
-It can coexist with Terrain 1.12 (`PMGN32610`, `PUMPKN112`). Use the
+**Pumpkin - Terrain 1.14** (`PMGN32612`) uses `/dev_hdd0/data/PUMPKN114`.
+It can coexist with Terrain 1.13 (`PMGN32611`, `PUMPKN113`). Use the
 trusted LAN setup above. The two titles have separate settings and worlds.
 
 ```sh
@@ -143,15 +156,18 @@ python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain-113/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain-113/Pumpkin-Terrain-113.pkg` on custom firmware.
+Open `ps3/dist/terrain-114/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-114/Pumpkin-Terrain-114.pkg` on custom firmware.
 
-**To keep a 1.12 world**, stop both servers and back up `PUMPKN112`.
-Before the first 1.13 launch, create `PUMPKN113` and copy the entire
-`PUMPKN112/world` directory into it. Keep any existing 1.13 world separate.
-On the first start, wait for the PUMP 1.1 conversion and the server-ready
-message. Terrain 1.12 cannot read the upgraded chunks. To roll back, launch
-1.12 with the untouched original world and a Java 26.4 client.
+**To keep a 1.13 world**, stop both servers and back up `PUMPKN113`.
+Before the first 1.14 launch, create `PUMPKN114` and copy the entire
+`PUMPKN113/world` directory into it. Keep any existing 1.14 world separate.
+Both versions use the same world format and Java Edition 26.4.1.
+
+For a 1.12 world, back up `PUMPKN112` and copy its `world` directory instead.
+Wait for the PUMP 1.1 conversion and the server-ready message. Terrain 1.12
+cannot read upgraded chunks. To roll back, launch 1.12 with the untouched
+original world and a Java 26.4 client.
 
 1. Launch without a mode file. Join and walk into new terrain. Look for
    **2 workers** for interpolation, **noise 2** and **blocks 1**. Checked
@@ -159,7 +175,7 @@ message. Terrain 1.12 cannot read the upgraded chunks. To roll back, launch
    `SPE managed cave worker ready` when the sixth SPE is available. A saved
    area may have no new terrain work.
 2. After a clean verification, quit and let Pumpkin save. Use multiMAN to
-   put the plain text `six` in `/dev_hdd0/data/PUMPKN113/density-mode.txt`.
+   put the plain text `six` in `/dev_hdd0/data/PUMPKN114/density-mode.txt`.
    Relaunch and explore new chunks. The **noise**, **caves**, **blocks**
    and **surf** rows should show results in use.
 3. If a worker fails, photograph the counters, quit and change the file to
@@ -222,10 +238,11 @@ neighbors take precedence. The fallback uses the saved border only if
 its coordinates, length and biome IDs are valid. Older chunks without a
 border keep the previous edge behavior when neighbors are absent.
 
-During a reload the load worker can prepare the biome portion of an
-outgoing chunk packet. The sender rechecks the seed and the entire local
-biome grid, including the border, before using that result once. Other
-packet fields still come from the live chunk.
+Load and generation workers prepare the biome portion of outgoing packets
+for watched chunks. Each chunk can retain one biome grid and its packed
+palettes. Players share the packed data while the seed and the entire
+grid, including the border, still match. The sender rechecks both on
+each send. Other packet fields still come from the live chunk.
 
 At startup a blocking worker checks up to four point-of-interest regions
 around spawn. It caches missing regions and loads files up to 64 KiB each
@@ -317,6 +334,11 @@ match the PPU again. A reply still missing after two seconds, a wrong
 token, a mismatch or an invalid result disables the worker. Generation
 never waits for either deadline. Active modes compare the first usable
 result for each task and each new set of permutations on each worker.
+
+At startup each raw noise worker runs a known limit field and each
+interpolation worker checks the squeeze calculation. This lets RPCS3
+compile those paths before generation starts. The startup checks do
+not count as terrain jobs or replace verification on real terrain.
 
 The SPE rows are cumulative. **noise** and **caves** count samples,
 **blocks** counts definite choices, and **surf** and **depth** show

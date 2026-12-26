@@ -108,7 +108,11 @@ impl Mailbox {
             if start.elapsed() >= timeout {
                 return Err("no reply");
             }
-            std::hint::spin_loop();
+            if timeout == STARTUP_TIMEOUT {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
         }
         Ok(())
     }

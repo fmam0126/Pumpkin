@@ -141,7 +141,7 @@ impl PreparedBatch {
                 &self.loaded_chunks,
                 self.biome_zoom_seed,
             )
-            .into_iter(),
+            .iter(),
             self.has_skylight,
             &mut chunk_buf,
             CURRENT_MC_VERSION,

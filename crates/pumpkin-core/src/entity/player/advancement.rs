@@ -531,6 +531,16 @@ impl PlayerAdvancement {
             root,
             self,
             &mut |player_advancement, node| {
+                // An unfinished leaf without a display cannot be visible. Avoid
+                // allocating every recipe's empty criteria on the first PS3 tick.
+                #[cfg(any(test, target_vendor = "ps3"))]
+                if node.children.is_empty() && !node.has_display() {
+                    return player_advancement
+                        .progress
+                        .map
+                        .get(node.value)
+                        .is_some_and(AdvancementProgress::is_done);
+                }
                 player_advancement
                     .progress
                     .get_mut_or_start_progress(node.value)
@@ -779,6 +789,30 @@ mod tests {
         assert!(pa.is_first_packet);
         assert!(pa.roots_to_update.is_empty());
         assert!(pa.progress.is_empty());
+    }
+
+    #[test]
+    fn hidden_recipe_progress_is_created_on_award() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let manager = Arc::new(AdvancementManager::new(dir.path(), true, true));
+        let mut player = PlayerAdvancement::new(manager, Uuid::new_v4());
+        let recipe = Advancement::RECIPES_DECORATIONS_CHEST;
+        let root = ADVANCEMENT_TREE
+            .get_node_from_id(&Advancement::RECIPES_ROOT.id)
+            .ok_or("missing recipe root")?;
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        player.update_tree_visibility(root, &mut added, &mut removed);
+        assert!(added.is_empty());
+        assert!(!player.progress.map.contains_key(recipe));
+
+        assert!(player.award(recipe, "has_lots_of_items").completed);
+        player.update_tree_visibility(root, &mut added, &mut removed);
+        assert!(added.contains(&recipe));
+        assert!(added.contains(&Advancement::RECIPES_ROOT));
+        assert!(player.progress_changed.contains(recipe));
+        assert!(player.progress_changed.contains(Advancement::RECIPES_ROOT));
+        Ok(())
     }
 
     #[test]

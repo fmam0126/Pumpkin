@@ -1671,6 +1671,8 @@ impl World {
 
         self.flush_block_updates();
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
+        #[cfg(target_vendor = "ps3")]
+        let t_poi = std::time::Instant::now();
         self.process_poi_chunks();
         // Vanilla `processPacketsAndTick` handles every player's queued packets before the level
         // tick advances time and runs scheduled ticks, and so before any player ticks.
@@ -1684,7 +1686,11 @@ impl World {
         let packet_elapsed = t_packets.elapsed();
         // Vanilla `ServerLevel.tick` is handling the tick from its start through `runBlockEvents`.
         self.handling_tick.store(true, Ordering::Relaxed);
+        #[cfg(target_vendor = "ps3")]
+        let t_active = std::time::Instant::now();
         self.update_active_chunks();
+        #[cfg(target_vendor = "ps3")]
+        let t_environment = std::time::Instant::now();
         self.tick_environment();
         {
             let _raids_tick = self
@@ -1715,6 +1721,8 @@ impl World {
         // Vanilla `ThreadedLevelLightEngine` drains on the light thread between ticks, so
         // random ticks and precipitation read light from the last tick's changes. One
         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
+        #[cfg(target_vendor = "ps3")]
+        let t_lighting = std::time::Instant::now();
         self.level.light_engine.drain_queued(&self.level);
         let t_chunks = std::time::Instant::now();
         self.tick_chunks();
@@ -1901,6 +1909,8 @@ impl World {
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();
 
+        #[cfg(target_vendor = "ps3")]
+        let t_tracking = std::time::Instant::now();
         // Like vanilla `sendChanges`: before the next tick's packets
         for player in players.iter() {
             player.send_velocity_changes();
@@ -1948,11 +1958,28 @@ impl World {
         }
         let block_entity_elapsed = t_be.elapsed();
 
+        #[cfg(target_vendor = "ps3")]
+        let t_notify = std::time::Instant::now();
         self.level
             .chunk_loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .send_change();
+
+        #[cfg(target_vendor = "ps3")]
+        pumpkin_util::ps3_metrics::record_world(pumpkin_util::ps3_metrics::WorldTiming {
+            poi: t_packets - t_poi,
+            packets: packet_elapsed,
+            activation: t_environment - t_active,
+            environment: t_lighting - t_environment,
+            lighting: t_chunks - t_lighting,
+            chunks: chunk_elapsed,
+            players: player_elapsed,
+            entities: entity_elapsed,
+            tracking: t_be - t_tracking,
+            block_entities: block_entity_elapsed,
+            notify: t_notify.elapsed(),
+        });
 
         if let Some(ref fight_mutex) = self.dragon_fight {
             dragon_fight::DragonFight::tick(fight_mutex, self);

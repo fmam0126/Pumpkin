@@ -9,6 +9,7 @@ use pumpkin_util::ps3_metrics::{Sample, take_sample};
 use std::{
     collections::VecDeque,
     ffi::c_void,
+    fmt::Write as _,
     io::{self, Write},
     ptr, slice,
     sync::{
@@ -164,12 +165,14 @@ impl Display {
     }
 
     pub fn present(&mut self) -> Result<(), Error> {
-        if let Some(sample) = take_sample() {
-            self.status = format_status(&sample, self.cols);
+        if let Some(mut sample) = take_sample() {
+            let percentiles = sample.percentiles();
+            self.status = format_status(&sample, self.cols, percentiles.map(|(_, p99)| p99));
             #[cfg(any(feature = "spe", feature = "density"))]
             self.status.push_str(&crate::spe::status());
             #[cfg(feature = "terrain")]
             crate::terrain::write_status(&mut self.status, &sample);
+            write_tick_profile(&mut self.status, &sample, percentiles);
             syscalls::sys_tty_write(&self.status);
             self.status_buffers_left = 2;
         }
@@ -199,7 +202,35 @@ impl Display {
     }
 }
 
-fn format_status(sample: &Sample, cols: usize) -> String {
+fn write_tick_profile(text: &mut String, sample: &Sample, percentiles: Option<(u32, u32)>) {
+    let _ = write!(
+        text,
+        "PPU  >50 ms {} >100 ms {}",
+        sample.over_50_ms, sample.over_100_ms
+    );
+    if let Some((p95, p99)) = percentiles {
+        let _ = write!(text, " p95 {p95} p99 {p99} us");
+    }
+    text.push('\n');
+    let p = &sample.peak_world;
+    let _ = writeln!(
+        text,
+        "PHASE peak us poi {} packets {} active {} environment {} light {} chunks {} players {} entities {} tracking {} be {} notify {}",
+        p.poi.as_micros(),
+        p.packets.as_micros(),
+        p.activation.as_micros(),
+        p.environment.as_micros(),
+        p.lighting.as_micros(),
+        p.chunks.as_micros(),
+        p.players.as_micros(),
+        p.entities.as_micros(),
+        p.tracking.as_micros(),
+        p.block_entities.as_micros(),
+        p.notify.as_micros(),
+    );
+}
+
+fn format_status(sample: &Sample, cols: usize, p99_us: Option<u32>) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     let g = &sample.generation;
@@ -208,10 +239,20 @@ fn format_status(sample: &Sample, cols: usize) -> String {
     let free = unsafe { syscalls::sys_memory_get_user_memory_size() }
         .map(|(_, bytes)| format!("{:.1} MiB", f64::from(bytes) / MIB))
         .unwrap_or_else(|_| "n/a".into());
-    let timings = match sample.avg_tick() {
+    let mut timings = match sample.avg_tick() {
         Some(avg) => format!("avg {:.1} max {:.1} ms", ms(avg), ms(sample.max_tick)),
         None => "no completed ticks".into(),
     };
+    if cols >= WIDE_COLUMNS
+        && let Some(p99) = p99_us
+    {
+        let _ = write!(
+            timings,
+            " p99 {:.1} ms | {} over 50 ms",
+            f64::from(p99) / 1000.0,
+            sample.over_50_ms
+        );
+    }
     let (gen_split, dens_split) = if cols < WIDE_COLUMNS {
         ("\nGEN  jobs/ms  ", "\nDENS jobs/ms  ")
     } else {

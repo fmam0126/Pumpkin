@@ -115,18 +115,24 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
         } else {
             refresh_heightmaps(&chunk);
             #[cfg(target_vendor = "ps3")]
-            if level.is_chunk_watched(&pos) {
-                crate::biome::cached_chunk_resolver::CachedChunkBiomeResolver::prepare(
-                    &chunk,
-                    &level.loaded_chunks,
-                    level.biome_zoom_seed(),
-                );
-            }
+            prepare_watched_biomes(&chunk, level, pos);
             Chunk::Level(chunk)
         }
     } else {
         let proto = load_proto_chunk(&chunk, level);
         Chunk::Proto(Box::new(proto))
+    }
+}
+
+#[cfg(target_vendor = "ps3")]
+fn prepare_watched_biomes(chunk: &crate::chunk::ChunkData, level: &Level, pos: ChunkPos) {
+    if level.is_chunk_watched(&pos) {
+        // Compute the packet palettes before publication, off the simulation thread.
+        let _ = crate::biome::cached_chunk_resolver::CachedChunkBiomeResolver::network_sections(
+            chunk,
+            &level.loaded_chunks,
+            level.biome_zoom_seed(),
+        );
     }
 }
 
@@ -349,6 +355,12 @@ pub fn run_generation(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let generator = level.world_gen.load();
         if cache.advance(stage, &generator, portal, &level.lighting_config) {
+            #[cfg(target_vendor = "ps3")]
+            if stage == StagedChunkEnum::Full
+                && let [Chunk::Level(chunk)] = cache.chunks.as_slice()
+            {
+                prepare_watched_biomes(chunk, level, pos);
+            }
             RecvChunk::Generation(cache)
         } else {
             RecvChunk::NoiseFailed(cache, Arc::downgrade(&generator))

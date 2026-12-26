@@ -77,6 +77,38 @@ fn build_table(table: &mut [u32; PAGE], p: &[u8; PERM]) {
     }
 }
 
+// Exercise the raw limit kernel at startup, before RPCS3 has a generation
+// deadline. Gradient zero is (1, 1, 0), so at (x, 0, 0) we get x - fade(x).
+pub(super) fn test_limit(worker: &mut NoiseWorker) -> Result<(), &'static str> {
+    let input = &mut *worker.input;
+    let x = 0.25;
+    let fade = pumpkin_util::math::smoothstep(x);
+    let page = &mut input.coordinates[0];
+    page[LAYER_COUNT] = 1;
+    page[AMP..AMP + 4].fill(1.0_f32.to_bits());
+    for i in 0..GRID {
+        axis(&mut page[X + 4 * i..], 0, x, fade);
+        axis(&mut page[Z + 4 * i..], 0, 0.0, 0.0);
+    }
+    axis(&mut page[Y..], 0, 0.0, 0.0);
+    build_table(&mut input.tables[0], &[0; PERM]);
+    input.resident = false;
+    let mailbox = worker.mailbox.as_mut().ok_or("missing mailbox")?;
+    if !mailbox.submit(REFRESH | 1) {
+        return Err("startup mailbox unavailable");
+    }
+    mailbox.collect(crate::mailbox::STARTUP_TIMEOUT)?;
+    // SAFETY: the matching reply follows the PUT, and startup owns the worker.
+    let output = unsafe { &*worker.output.get() };
+    if output[..GRID * GRID]
+        .iter()
+        .any(|&bits| bits != (x - fade).to_bits())
+    {
+        return Err("limit noise check failed");
+    }
+    Ok(())
+}
+
 // Adjacent chunks share Y coordinates. Match every input to the axis calculation,
 // including both smear parameters, even after a change of sampler or dimension.
 struct VerticalAxis {

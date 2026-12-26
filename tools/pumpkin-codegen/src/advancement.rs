@@ -2163,6 +2163,8 @@ pub(crate) fn build() -> TokenStream {
                 }
             }
 
+            // Inlining the list into pumpkin-core duplicates the full criteria tables on the PPU.
+            #[cfg_attr(target_vendor = "ps3", inline(never))]
             pub fn get_advancements_list() -> [&'static Advancement; #capacity] {
                 [#advancement_list]
             }

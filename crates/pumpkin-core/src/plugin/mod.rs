@@ -2413,20 +2413,32 @@ impl PluginManager {
         clippy::expect_used,
         reason = "Only the typed dispatch wrapper takes the payload, after handlers finish."
     )]
-    async fn dispatch_event<E: Payload + 'static>(
+    fn dispatch_event<E: Payload + 'static>(
         server: &Arc<Server>,
         event: E,
         handlers: &[Arc<dyn DynEventHandler>],
-    ) -> E {
+    ) -> impl Future<Output = E> {
+        // Move large payloads (such as dialogs) into the slot before building the future.
         let slot = Arc::new(RwLock::new(Some(event)));
+        async move {
+            Self::run_handlers(server, slot.clone(), handlers).await;
+            slot.write().await.take().expect("dispatch owns the event")
+        }
+    }
 
+    // Keep the async handler loop shared across event types on memory-limited targets.
+    async fn run_handlers(
+        server: &Arc<Server>,
+        slot: Arc<RwLock<dyn EventSlot>>,
+        handlers: &[Arc<dyn DynEventHandler>],
+    ) {
         for handler in handlers.iter().filter(|handler| handler.is_blocking()) {
-            let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
-
             handler
                 .handle_dyn(
                     server,
-                    QueuedEvent(QueuedEventInner::ReadWrite(slot_clone.write_owned().await)),
+                    QueuedEvent(QueuedEventInner::ReadWrite(
+                        slot.clone().write_owned().await,
+                    )),
                 )
                 .await;
         }
@@ -2436,7 +2448,7 @@ impl PluginManager {
                 .iter()
                 .filter(|handler| !handler.is_blocking())
                 .map(|handler| {
-                    let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
+                    let slot_clone = slot.clone();
                     async {
                         handler
                             .handle_dyn(
@@ -2450,8 +2462,6 @@ impl PluginManager {
                 }),
         )
         .await;
-
-        slot.write().await.take().expect("dispatch owns the event")
     }
 
     /// Returns the event after blocking handlers and notifications have finished.
