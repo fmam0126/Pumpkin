@@ -24,7 +24,7 @@ pub const ROOT: &str = "/dev_hdd0/data/PUMPKNSPE";
 #[cfg(all(feature = "density", not(feature = "terrain")))]
 pub const ROOT: &str = "/dev_hdd0/data/PUMPKNDEN";
 #[cfg(feature = "terrain")]
-pub const ROOT: &str = "/dev_hdd0/data/PUMPKN112";
+pub const ROOT: &str = "/dev_hdd0/data/PUMPKN113";
 
 pub(crate) use files::recover_save;
 #[cfg(feature = "density")]
@@ -220,8 +220,9 @@ macro_rules! math {
 }
 
 math!(
-    acos(x): f64, asin(x): f64, atan2(y,x): f64, cos(x): f64, cosf(x): f32,
-    exp2f(x): f32, hypot(x,y): f64, hypotf(x,y): f32, log(x): f64, logf(x): f32,
+    acos(x): f64, asin(x): f64, asinf(x): f32, atan2(y,x): f64, atan2f(y,x): f32,
+    cos(x): f64, cosf(x): f32, exp2(x): f64, exp2f(x): f32,
+    hypot(x,y): f64, hypotf(x,y): f32, log(x): f64, logf(x): f32,
     pow(x,y): f64, sin(x): f64, sinf(x): f32,
 );
 

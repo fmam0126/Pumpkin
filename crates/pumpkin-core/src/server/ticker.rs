@@ -46,6 +46,25 @@ pub struct Ticker;
 pub static ON_TICKER_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 impl Ticker {
+    pub(crate) fn spawn(server: Arc<Server>) -> std::io::Result<()> {
+        // Register before spawning so shutdown cannot miss the last tick.
+        let token = server.tasks.token();
+        // The simulation pool has a single PS3 worker. Keep tick's install local to it.
+        #[cfg(target_vendor = "ps3")]
+        let simulation_pool = Arc::clone(&server.simulation_pool);
+        let ticker = move || {
+            let _token = token;
+            Self::run(&server);
+        };
+        #[cfg(target_vendor = "ps3")]
+        simulation_pool.spawn(ticker);
+        #[cfg(not(target_vendor = "ps3"))]
+        std::thread::Builder::new()
+            .name("Server-Ticker".into())
+            .spawn(ticker)?;
+        Ok(())
+    }
+
     /// Runs the main server tick loop on a dedicated thread.
     pub fn run(server: &Arc<Server>) {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.

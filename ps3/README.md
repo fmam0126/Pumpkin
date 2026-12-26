@@ -3,6 +3,12 @@
 This builds the existing Pumpkin dedicated server for the Cell PPU. The PS3
 window shows the server log. Join from a separate Java Edition client to play.
 
+[Terrain 1.13](#optional-spe-terrain-experiment) builds Pumpkin
+[0.3.1+26.4.1-26.70](https://github.com/Pumpkin-MC/Pumpkin/commit/07c5eb107981e8d8128d55bffa96ed9d1b480b6d)
+for **Java Edition 26.4.1** (protocol 779). Use `--terrain` for the new
+title and save directory. The other build variants reuse their old save
+directories. Back those up before running a new build against them.
+
 **Use only on a trusted LAN.** New installations listen on all IPv4 interfaces
 at `0.0.0.0:25565`. The server runs offline without authentication or
 encryption, so clients can choose another player's name. Keep port forwarding
@@ -19,7 +25,7 @@ want a baseline. You can also go straight from 01.01 to 01.03.
 2. Select **Game → Package Manager → Install Package Files → Standard**
    on the PS3 and choose the package.
 3. Launch **Pumpkin - LAN Server** and wait for `Server is now running`.
-4. In **Minecraft Java Edition 26.4** on a PC on the same network, choose
+4. In **Minecraft Java Edition 26.4.1** on a PC on the same network, choose
    **Multiplayer → Direct Connection**. Enter the PS3's current IP followed
    by `:25565`, for example `192.168.1.42:25565`. Find it under
    [Settings → System Settings → System Information](https://manuals.playstation.net/document/en/ps3/3_10/settings/systeminfo.html).
@@ -36,7 +42,7 @@ want a baseline. You can also go straight from 01.01 to 01.03.
    The first LLVM compilation can take several minutes. Use Vulkan and the
    default PPU LLVM recompiler for play. The static interpreter starts faster
    but generating new terrain can take much longer.
-3. Wait for `Server is now running`. Connect from **Java Edition 26.4** on
+3. Wait for `Server is now running`. Connect from **Java Edition 26.4.1** on
    the same PC at `127.0.0.1:25565`. Pumpkin logs joins and leaves on screen
    and mirrors the output to RPCS3's `TTY.log`.
 4. Close the game window and confirm **Exit Game?** to let Pumpkin save
@@ -128,17 +134,24 @@ The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
 
 ### Optional SPE terrain experiment
 
-**Pumpkin - Terrain 1.12** (`PMGN32610`) uses `/dev_hdd0/data/PUMPKN112`.
-It can coexist with 01.11 (`PMGN32609`, `PUMPKN111`). Use the trusted LAN
-setup above. The two titles have separate configuration files and worlds.
+**Pumpkin - Terrain 1.13** (`PMGN32611`) uses `/dev_hdd0/data/PUMPKN113`.
+It can coexist with Terrain 1.12 (`PMGN32610`, `PUMPKN112`). Use the
+trusted LAN setup above. The two titles have separate settings and worlds.
 
 ```sh
 python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain-112/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain-112/Pumpkin-Terrain-112.pkg` on custom firmware.
+Open `ps3/dist/terrain-113/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-113/Pumpkin-Terrain-113.pkg` on custom firmware.
+
+**To keep a 1.12 world**, stop both servers and back up `PUMPKN112`.
+Before the first 1.13 launch, create `PUMPKN113` and copy the entire
+`PUMPKN112/world` directory into it. Keep any existing 1.13 world separate.
+On the first start, wait for the PUMP 1.1 conversion and the server-ready
+message. Terrain 1.12 cannot read the upgraded chunks. To roll back, launch
+1.12 with the untouched original world and a Java 26.4 client.
 
 1. Launch without a mode file. Join and walk into new terrain. Look for
    **2 workers** for interpolation, **noise 2** and **blocks 1**. Checked
@@ -146,7 +159,7 @@ Open `ps3/dist/terrain-112/EBOOT.ELF` in RPCS3 or install
    `SPE managed cave worker ready` when the sixth SPE is available. A saved
    area may have no new terrain work.
 2. After a clean verification, quit and let Pumpkin save. Use multiMAN to
-   put the plain text `six` in `/dev_hdd0/data/PUMPKN112/density-mode.txt`.
+   put the plain text `six` in `/dev_hdd0/data/PUMPKN113/density-mode.txt`.
    Relaunch and explore new chunks. The **noise**, **caves**, **blocks**
    and **surf** rows should show results in use.
 3. If a worker fails, photograph the counters, quit and change the file to

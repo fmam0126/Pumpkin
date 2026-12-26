@@ -13,6 +13,20 @@ pub use identity::load_or_create_identity_key;
 pub use session::NetherNetSession;
 
 #[cfg(test)]
+pub(crate) use scoreboard_tests::test_client;
+
+#[cfg(test)]
+pub(crate) async fn test_packets(client: &super::BedrockClient) -> Vec<bytes::Bytes> {
+    let mut packets = Vec::new();
+    let mut guard = client.outgoing_packet_queue_recv.lock().await;
+    let queue = guard.as_mut().unwrap();
+    while let Ok(packet) = queue.try_recv() {
+        packets.push(packet.data);
+    }
+    packets
+}
+
+#[cfg(test)]
 mod scoreboard_tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -82,7 +96,7 @@ mod scoreboard_tests {
         }
     }
 
-    async fn test_client(
+    pub async fn test_client(
         server: &Arc<Server>,
     ) -> Result<Arc<BedrockClient>, Box<dyn std::error::Error>> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -288,7 +302,7 @@ mod scoreboard_tests {
                 TextComponent::text("Late Objective"),
                 RenderType::Integer,
                 None,
-                "dummy",
+                crate::world::scoreboard::ObjectiveCriterion::Dummy,
             ),
         );
         let removal = queue.try_recv()?;

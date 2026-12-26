@@ -28,6 +28,8 @@ tracing.workspace = true
 console-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(not(target_vendor = "ps3"))'.dependencies]
+colored.workspace = true
+terminal_size.workspace = true
 pumpkin-wasm-host.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["signal"] }
