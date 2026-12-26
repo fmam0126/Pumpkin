@@ -18,9 +18,36 @@ pub(crate) const FRDS: u32 = 0x3b9;
 // the 29 excess fraction bits explicitly. Adding half minus one plus the
 // retained low bit breaks ties to even. Carry only into the paired high word.
 pub(crate) fn round(a: &mut SpuAsm, reg: Reg) {
-    a.rotmi(r68, reg, -29).and(r68, r68, r65).a(r68, r68, r66);
-    a.a(r69, reg, r68).clgt(r70, reg, r69).rotqbyi(r70, r70, 4);
-    a.sf(r69, r70, r69).and(reg, r69, r67);
+    round_batch(a, &[(reg, r68, r69, r70)]);
+}
+
+// Schedule independent lanes together to hide carry and shuffle latency.
+// Each tuple contains a value and three temporary registers.
+pub(crate) fn round_batch(a: &mut SpuAsm, regs: &[(Reg, Reg, Reg, Reg)]) {
+    for &(value, bit, _, _) in regs {
+        a.rotmi(bit, value, -29);
+    }
+    for &(_, bit, _, _) in regs {
+        a.and(bit, bit, r65);
+    }
+    for &(_, bit, _, _) in regs {
+        a.a(bit, bit, r66);
+    }
+    for &(value, bit, sum, _) in regs {
+        a.a(sum, value, bit);
+    }
+    for &(value, _, sum, carry) in regs {
+        a.clgt(carry, value, sum);
+    }
+    for &(_, _, _, carry) in regs {
+        a.rotqbyi(carry, carry, 4);
+    }
+    for &(_, _, sum, carry) in regs {
+        a.sf(sum, carry, sum);
+    }
+    for &(value, _, sum, _) in regs {
+        a.and(value, sum, r67);
+    }
 }
 
 // Mirror Pumpkin's f32 start + delta * (end - start) without FMA or

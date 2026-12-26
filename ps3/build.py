@@ -71,7 +71,7 @@ def main():
                             help="Build the PS3 terrain experiment")
     args = parser.parse_args()
     # A link-only rebuild must never pick up the previous title's save path.
-    variant = "terrain-110" if args.variant == "terrain" else args.variant or ""
+    variant = "terrain-112" if args.variant == "terrain" else args.variant or ""
     target = TARGET / variant
     dist = DIST / variant
     archive = target / TRIPLE / "release/libpumpkin_ps3.a"

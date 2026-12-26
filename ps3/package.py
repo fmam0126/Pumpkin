@@ -21,8 +21,8 @@ def main():
     experiment.add_argument("--terrain", action="store_true", help="Package the server with SPE terrain workers")
     args = parser.parse_args()
     if args.terrain:
-        dist, title_id, version = DIST / "terrain-110", "PMGN32608", "01.10"
-        title, filename = "Pumpkin - Terrain 1.10", "Pumpkin-Terrain-110.pkg"
+        dist, title_id, version = DIST / "terrain-112", "PMGN32610", "01.12"
+        title, filename = "Pumpkin - Terrain 1.12", "Pumpkin-Terrain-112.pkg"
     elif args.density:
         dist, title_id, version = DIST / "density", "PMDN32604", "01.05"
         title, filename = "Pumpkin - Density Test", "Pumpkin-Density.pkg"

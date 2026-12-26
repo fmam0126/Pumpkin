@@ -3314,6 +3314,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn walk_floor_distinguishes_heights_fluids_and_late_chunk_loads() -> TestResult {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let pos = BlockPos::new(2, 65, 2);
+        let mut ctx = PathfindingContext::new(pos.0, world.clone());
+        assert_eq!(ctx.cached_walk_floor(&pos, false), 64.0);
+
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(2, 64, 2, Block::OAK_FENCE.default_state.id);
+        chunk.set_block_absolute_y(10, 64, 2, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(10, 65, 2, Block::WATER.default_state.id);
+        chunk.set_block_absolute_y(2, 80, 2, Block::CACTUS.default_state.id);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let below = pos.down().0;
+        let above = Vector3::new(2, 80, 2);
+        assert_eq!(ctx.get_path_type_from_state(below), PathType::Fence);
+        assert_eq!(ctx.get_path_type_from_state(above), PathType::DamageOther);
+        assert_eq!(ctx.get_path_type_from_state(below), PathType::Fence);
+        let other = BlockPos::new(10, 65, 2);
+        assert_eq!(ctx.cached_walk_floor(&pos, false), 65.5);
+        assert_eq!(ctx.cached_walk_floor(&other, false), 65.0);
+        assert_eq!(ctx.cached_walk_floor(&other, true), 65.5);
+        assert_eq!(ctx.cached_walk_floor(&other, false), 65.0);
+
+        world.level.loaded_chunks.remove(&Vector2::new(0, 0));
+        ctx.clear_caches();
+        assert_eq!(ctx.get_path_type_from_state(below), PathType::Open);
+        assert_eq!(ctx.cached_walk_floor(&other, false), 64.0);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pathfinding_context_has_collision_detects_fence_top_extension() -> TestResult {
         use pumpkin_data::Block;
         use pumpkin_util::math::{boundingbox::BoundingBox, vector2::Vector2};

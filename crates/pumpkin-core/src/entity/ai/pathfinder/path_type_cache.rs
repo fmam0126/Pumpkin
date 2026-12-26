@@ -1,4 +1,7 @@
-use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::math::{
+    position::{BlockPos, pack_local_chunk_section},
+    vector3::Vector3,
+};
 
 use crate::entity::ai::pathfinder::node::PathType;
 use rustc_hash::FxHashMap;
@@ -27,8 +30,7 @@ impl PathTypeCache {
     where
         F: FnOnce() -> PathType,
     {
-        let key = Self::position_to_key(pos);
-        let index = Self::key_to_index(key);
+        let (key, index) = Self::slot(pos);
 
         if let Some(cached_type) = self.get_from_array(index, key) {
             return cached_type;
@@ -45,8 +47,7 @@ impl PathTypeCache {
 
     #[must_use]
     pub fn get(&self, pos: Vector3<i32>) -> Option<PathType> {
-        let key = Self::position_to_key(pos);
-        let index = Self::key_to_index(key);
+        let (key, index) = Self::slot(pos);
 
         if let Some(cached_type) = self.get_from_array(index, key) {
             return Some(cached_type);
@@ -56,8 +57,7 @@ impl PathTypeCache {
     }
 
     pub fn insert(&mut self, pos: Vector3<i32>, path_type: PathType) {
-        let key = Self::position_to_key(pos);
-        let index = Self::key_to_index(key);
+        let (key, index) = Self::slot(pos);
         self.insert_internal(pos, key, index, path_type);
     }
 
@@ -79,8 +79,7 @@ impl PathTypeCache {
     }
 
     pub fn invalidate(&mut self, pos: Vector3<i32>) {
-        let key = Self::position_to_key(pos);
-        let index = Self::key_to_index(key);
+        let (key, index) = Self::slot(pos);
 
         if self.positions[index] == key {
             self.path_types[index] = None;
@@ -94,15 +93,17 @@ impl PathTypeCache {
         self.overflow_cache.clear();
     }
 
-    fn position_to_key(pos: Vector3<i32>) -> i64 {
-        ((i64::from(pos.x) & 0x03FF_FFFF) << 38)
-            | ((i64::from(pos.z) & 0x03FF_FFFF) << 12)
-            | (i64::from(pos.y) & 0xFFF)
-    }
-
-    const fn key_to_index(key: i64) -> usize {
-        let hash = Self::hash_long(key);
-        (hash as usize) & CACHE_MASK
+    fn slot(pos: Vector3<i32>) -> (i64, usize) {
+        let pos = BlockPos(pos);
+        let key = pos.as_long();
+        let index = if cfg!(any(test, target_vendor = "ps3")) {
+            // Adjacent positions have distinct slots without a 64-bit hash on the PPU.
+            // The full key still distinguishes different sections.
+            pack_local_chunk_section(&pos) as usize
+        } else {
+            Self::hash_long(key) as usize & CACHE_MASK
+        };
+        (key, index)
     }
 
     const fn hash_long(mut x: i64) -> i64 {

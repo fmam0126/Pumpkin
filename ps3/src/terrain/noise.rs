@@ -1,6 +1,6 @@
 use super::{
-    CAVE_STATS, EXTRA, EXTRA_STATS, HUMID_STATS, LAND_STATS, NOISE, NOISE_WORKERS, NoiseWorker,
-    SURFACE_STATS, TEMP_STATS, layout::*,
+    CAVE_STATS, EXTRA, HUMID_STATS, LAND_STATS, Meter, NOISE, NOISE_WORKERS, NoiseWorker,
+    ORE_STATS, SURFACE_STATS, TEMP_STATS, layout::*,
 };
 use pumpkin_util::noise::{
     perlin::{Noise, PerlinNoise, spe::GRADIENTS},
@@ -9,8 +9,18 @@ use pumpkin_util::noise::{
 use pumpkin_world::generation::noise::{
     perlin::DoublePerlinNoiseSampler,
     router::density_volume::DensityBuffer,
-    spe::{CaveGrid, ClimateBatch, ClimateField, LimitFields, SIDE, SurfaceNoise},
+    spe::{BlendedField, CaveGrid, ClimateBatch, ClimateField, SIDE, SurfaceNoise},
 };
+use std::sync::{Mutex, MutexGuard};
+
+fn reserve(slot: &Mutex<NoiseWorker>) -> Option<MutexGuard<'_, NoiseWorker>> {
+    let mut worker = slot.try_lock().ok()?;
+    worker.available().then_some(worker)
+}
+
+fn grid_meter(job: &CaveGrid<'_>) -> &'static Meter {
+    if job.ore { &ORE_STATS } else { &CAVE_STATS }
+}
 
 // Byte offsets for SHUFB from [x, y, z, z-1] and its negation. Each Perlin
 // gradient selects exactly two signed components, one per mask byte.
@@ -171,11 +181,11 @@ impl Input {
 
 const _: () = assert!(std::mem::offset_of!(Input, upload) == NOISE_IN * 4);
 
-fn prepare(job: &LimitFields<'_>, input: &mut Input, side: usize) -> u8 {
-    let volume = job.volume;
+fn prepare(job: &BlendedField<'_>, volume: &DensityVolume, input: &mut Input) -> u8 {
     input.reserve_axes();
+    input.coordinates[0][LAYER_COUNT] = job.stack.layers.len() as u32;
     let mut refresh = !input.resident;
-    for (index, layer) in job.stacks[side].layers.iter().enumerate() {
+    for (index, layer) in job.stack.layers.iter().enumerate() {
         let page = &mut input.coordinates[index];
         let table = &mut input.tables[index];
         let xz_scale = job.xz_scale * layer.frequency;
@@ -220,6 +230,14 @@ struct Plane {
 }
 
 impl Plane {
+    fn rows(&self) -> usize {
+        if self.field.is_some() {
+            SIDE / 2
+        } else {
+            SIDE * 3 / 4
+        }
+    }
+
     fn prepare(&self, noise: &DoublePerlinNoiseSampler, input: &mut Input) -> Option<u8> {
         let layers = noise.normal().layers();
         let (first, capacity) = match self.field {
@@ -232,20 +250,21 @@ impl Plane {
             return None;
         }
         let columns = if self.field.is_some() { 1 } else { SIDE };
-        let command = input.normal(noise, first, ROWS, columns, 1)?;
+        let rows = self.rows();
+        let command = input.normal(noise, first, rows, columns, 1)?;
         let axes = &mut input.coordinates.as_flattened_mut()[4..];
         for (layer, page) in layers.iter().zip(axes.as_chunks_mut::<FLAT_PAGE>().0) {
             let n = &layer.noise;
             page[AMP..AMP + 4].fill(layer.amplitude.to_bits());
             let (y, rel, alpha) = PerlinNoise::axis(0.0, n.offset_y);
             axis(&mut page[Y..], y as u32, rel, alpha);
-            for (x, &coordinate) in self.x[..if self.field.is_some() { ROWS } else { SIDE }]
+            for (x, &coordinate) in self.x[..if self.field.is_some() { rows } else { SIDE }]
                 .iter()
                 .enumerate()
             {
                 normal_x(&mut page[X + x * 4..], n, coordinate * layer.frequency);
             }
-            for (z, &coordinate) in self.z[..ROWS].iter().enumerate() {
+            for (z, &coordinate) in self.z[..rows].iter().enumerate() {
                 let (k, rel, alpha) = PerlinNoise::axis(coordinate * layer.frequency, n.offset_z);
                 axis(&mut page[Z + z * 4..], k as u32, rel, alpha);
             }
@@ -253,8 +272,6 @@ impl Plane {
         Some(command)
     }
 }
-
-const ROWS: usize = SIDE / 2;
 
 pub(super) fn surface(noise: &DoublePerlinNoiseSampler, x: i32, z: i32) -> Option<SurfaceNoise> {
     let plane = Plane {
@@ -282,16 +299,14 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
         Some(ClimateField::Continentalness) => &LAND_STATS,
         None => &SURFACE_STATS,
     };
-    let Some(mut worker) = NOISE.iter().find_map(|slot| {
-        let mut worker = slot.try_lock().ok()?;
-        worker.available().then_some(worker)
-    }) else {
+    let Some(mut worker) = reserve(&EXTRA).or_else(|| NOISE.iter().find_map(reserve)) else {
         return false;
     };
     let Some(command) = plane.prepare(noise, &mut worker.input) else {
         return false;
     };
-    let band = output.len() / 2;
+    let row_len = output.len() / SIDE;
+    let band = plane.rows() * row_len;
     if !worker.submit_noise(command, meter, 0, band) {
         return false;
     }
@@ -308,54 +323,50 @@ fn sample_plane(noise: &DoublePerlinNoiseSampler, plane: Plane, output: &mut [f3
     };
     let (first, second) = output.split_at_mut(band);
     fill(second, band);
-    if !worker.finish(|data, check| {
-        if check {
-            fill(first, 0);
-            if first.iter().zip(data).any(|(v, &bits)| v.to_bits() != bits) {
-                return None;
-            }
-        } else {
-            for (v, &bits) in first.iter_mut().zip(data) {
-                *v = f32::from_bits(bits);
-                if !v.is_finite() {
-                    fill(first, 0);
-                    return None;
-                }
-            }
-        }
-        Some(band)
-    }) {
-        fill(first, 0);
-    }
+    finish_grid(&mut worker, first, row_len, |dst, row, _| {
+        fill(dst, row * row_len);
+    });
     true
 }
 
-pub(super) fn sample(job: &LimitFields<'_>, mut out: [&mut [f32]; 2], main: &mut dyn FnMut()) {
-    let volume = job.volume;
+pub(super) fn sample(
+    volume: &DensityVolume,
+    fields: [BlendedField<'_>; 3],
+    mut out: [&mut [f32]; 3],
+) {
+    crate::platform::checkpoint();
     let fill = |i: usize, dst: &mut [f32], start: usize, planes: usize| {
         let sub = DensityVolume {
             size_z: planes,
             min_block_z: volume.block_z(start),
             ..*volume
         };
-        job.stacks[i].add_to_volume(dst, &sub, job.xz_scale, job.y_scale, 1.0);
+        let job = &fields[i];
+        job.stack
+            .add_to_volume(dst, &sub, job.xz_scale, job.y_scale, 1.0);
     };
     let supported =
         volume.size_x == GRID && volume.size_z == GRID && (1..=MAX_Y).contains(&volume.size_y);
-    let pending = std::array::from_fn::<_, NOISE_WORKERS, _>(|i| {
-        if !supported || job.stacks[i].layers.len() != OCTAVES {
+    let pending = std::array::from_fn::<_, { NOISE_WORKERS + 1 }, _>(|i| {
+        let job = &fields[i];
+        if !supported || !(1..=OCTAVES).contains(&job.stack.layers.len()) {
             return None;
         }
-        let mut worker = NOISE[i].try_lock().ok()?;
-        if !worker.available() {
-            return None;
-        }
-        let command = prepare(job, &mut worker.input, i);
+        // Keep limit tables on their usual workers. A spare sixth SPE
+        // can start the main field while both limits are still running.
+        let (mut worker, meter) = if let Some(slot) = NOISE.get(i) {
+            (
+                reserve(slot).or_else(|| reserve(&EXTRA))?,
+                &super::NOISE_STATS,
+            )
+        } else {
+            (reserve(&EXTRA)?, &super::MAIN_STATS)
+        };
+        let command = prepare(job, volume, &mut worker.input);
         worker
-            .submit_noise(command, &super::NOISE_STATS, 0, out[i].len())
+            .submit_noise(command, meter, 0, out[i].len())
             .then_some(worker)
     });
-    main();
     for (i, (target, worker)) in out.iter_mut().zip(&pending).enumerate() {
         if worker.is_none() {
             fill(i, target, 0, volume.size_z);
@@ -392,7 +403,7 @@ fn finish_grid(
         fill(&mut target[offset..offset + stride], remaining, 1);
     }
     let end = remaining * stride;
-    if !worker.finish(|data, check| {
+    if !worker.finish_generation(|data, check| {
         if check {
             fill(&mut target[..end], 0, remaining);
             if let Some(k) = target.iter().zip(data).position(|(a, b)| a.to_bits() != *b) {
@@ -484,6 +495,7 @@ fn fill_cave(job: &CaveGrid<'_>, dst: &mut [f32], [x, z]: [usize; 2], planes: us
 // Submit the next fields before sampling the last one. The in-flight
 // fields are disjoint and can complete in any order.
 pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> bool {
+    crate::platform::checkpoint();
     if jobs.len() < 2 || !jobs.iter().all(supported) {
         return false;
     }
@@ -492,18 +504,11 @@ pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> 
         if next + 1 >= jobs.len() {
             return None;
         }
-        let (slot, meter) = if i == 0 {
-            (&EXTRA, &EXTRA_STATS)
-        } else {
-            (&NOISE[i - 1], &CAVE_STATS)
-        };
-        let mut worker = slot.try_lock().ok()?;
-        if !worker.available() {
-            return None;
-        }
+        let slot = if i == 0 { &EXTRA } else { &NOISE[i - 1] };
+        let mut worker = reserve(slot)?;
         let job = &jobs[next];
         let arg = prepare_caves(job, &mut worker.input, 0, GRID)?;
-        if !worker.submit_noise(arg, meter, job.field, outputs[next].len()) {
+        if !worker.submit_noise(arg, grid_meter(job), job.field, outputs[next].len()) {
             return None;
         }
         next += 1;
@@ -533,18 +538,24 @@ pub(super) fn branches(jobs: &[CaveGrid<'_>], outputs: &mut [DensityBuffer]) -> 
 const CAVE_PLANES: usize = GRID / NOISE_WORKERS;
 
 pub(super) fn caves(job: &CaveGrid<'_>, buffer: &mut [f32]) -> bool {
+    crate::platform::checkpoint();
     if !supported(job) {
         return false;
     }
     let plane = GRID * job.volume.size_y;
     let mut split = 0;
-    let pending = NOISE.each_ref().map(|slot| {
-        let mut worker = slot.try_lock().ok()?;
-        if !worker.available() {
+    let slots = if job.ore {
+        [&EXTRA, &NOISE[0], &NOISE[1]]
+    } else {
+        [&NOISE[0], &NOISE[1], &EXTRA]
+    };
+    let pending = slots.map(|slot| {
+        if split + CAVE_PLANES > GRID {
             return None;
         }
+        let mut worker = reserve(slot)?;
         let arg = prepare_caves(job, &mut worker.input, split, CAVE_PLANES)?;
-        if !worker.submit_noise(arg, &CAVE_STATS, job.field, CAVE_PLANES * plane) {
+        if !worker.submit_noise(arg, grid_meter(job), job.field, CAVE_PLANES * plane) {
             return None;
         }
         split += CAVE_PLANES;

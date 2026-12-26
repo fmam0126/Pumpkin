@@ -95,6 +95,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
     }
     // Otherwise the first join message parses every locale on the network worker.
     std::sync::LazyLock::force(&pumpkin_util::translation::TRANSLATIONS);
+    // A saved world can otherwise build the whole sine table in its first mob tick.
+    let _ = pumpkin_util::math::sin(0.0);
     #[cfg(any(feature = "spe", feature = "density"))]
     let _spe = spe::start();
     rayon::ThreadPoolBuilder::new()
@@ -110,6 +112,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
 
 fn boot() -> Result<i32, Box<dyn Error>> {
     platform::init_thread()?;
+    let _ = pumpkin_core::server::ticker::ON_TICKER_START.set(platform::mark_ticker);
     let mut display = Display::new()?;
     std::panic::set_hook(Box::new(|panic| {
         let _ = writeln!(ConsoleOutput, "{panic}");

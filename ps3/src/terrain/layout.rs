@@ -13,11 +13,13 @@ pub const X: usize = 0;
 pub const Z: usize = X + WIDTH * 4;
 pub const AMP: usize = Z + WIDTH * 4;
 pub const Y: usize = AMP + 4;
+// The last quadword of the first coordinate page holds the active layer count.
+pub const LAYER_COUNT: usize = PAGE - 4;
 pub const TABLES: usize = PAGE * OCTAVES;
 pub const NOISE_IN: usize = TABLES * 2;
 pub const NOISE_OUT: usize = (GRID * GRID * MAX_Y).next_multiple_of(4);
 const _: () = assert!(NOISE_OUT * 4 <= 16384);
-const _: () = assert!(Y + MAX_Y * 4 <= PAGE);
+const _: () = assert!(Y + MAX_Y * 4 <= LAYER_COUNT);
 const _: () = assert!(GRAD + PERM == PAGE && MAX_Y < REFRESH as usize);
 
 // Commands above MAX_Y encode the coordinate size in 512-byte units.
@@ -27,9 +29,9 @@ pub const COORD_BYTES: usize = 1 << COORD_SHIFT;
 pub const ROW_BITS: i8 = 8;
 pub const FLAT_PAGE: usize = Y + 4;
 pub const FLAT_LAYERS: usize = 20;
-pub const FLAT_CACHE: usize = 0x20000;
-// The surface stack is permanent. Cave fields and the separate climate
-// experiment use the remaining local store in mutually exclusive modes.
+// Leave the permanent surface stack and all cave and vein tables resident.
+// The climate experiment uses the same pages in a mutually exclusive mode.
+pub const FLAT_CACHE: usize = 0x1c000;
 pub const SHORT_STACK: usize = 8;
 pub const CACHE_PAGES: usize = (256 * 1024 - FLAT_CACHE) / (PAGE * 4);
 const _: () = assert!((4 + FLAT_PAGE * FLAT_LAYERS) * 4 <= 16384);

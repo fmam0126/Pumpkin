@@ -29,7 +29,7 @@ pub(crate) struct SpawnerParams {
     pub entity_nbt: Option<Arc<NbtCompound>>,
 }
 
-pub(crate) fn write_spawner_params_nbt(params: &SpawnerParams, nbt: &mut NbtCompound) {
+fn write_settings(params: &SpawnerParams, nbt: &mut NbtCompound) {
     nbt.put_short(DELAY_TAG, params.delay as i16);
     nbt.put_short("MinSpawnDelay", params.min_delay as i16);
     nbt.put_short("MaxSpawnDelay", params.max_delay as i16);
@@ -37,6 +37,17 @@ pub(crate) fn write_spawner_params_nbt(params: &SpawnerParams, nbt: &mut NbtComp
     nbt.put_short("SpawnRange", params.spawn_range as i16);
     nbt.put_short("MaxNearbyEntities", params.max_nearby_entities as i16);
     nbt.put_short("RequiredPlayerRange", params.required_player_range as i16);
+}
+
+// A chunk can be sent before the generated spawner becomes a live block entity.
+// SpawnerBlockEntity.getUpdateTag includes the settings but omits SpawnPotentials.
+pub(crate) fn prepare_update_tag(nbt: &mut NbtCompound) {
+    nbt.child_tags.remove("SpawnPotentials");
+    write_settings(&parse_spawner_nbt(nbt), nbt);
+}
+
+pub(crate) fn write_spawner_params_nbt(params: &SpawnerParams, nbt: &mut NbtCompound) {
+    write_settings(params, nbt);
 
     if let Some(entity_type) = params.entity_type {
         let mut spawn_entry = NbtCompound::new();
@@ -448,6 +459,25 @@ mod tests {
     use pumpkin_data::dimension::Dimension;
     use pumpkin_util::GameMode;
     use pumpkin_world::chunk::ChunkData;
+
+    #[test]
+    fn generated_spawner_sends_the_live_settings_before_its_first_tick() {
+        let live =
+            MobSpawnerBlockEntity::new(BlockPos::new(0, 0, 0), Some(&EntityType::CAVE_SPIDER));
+        let expected = live.chunk_data_nbt().unwrap();
+        let mut generated = NbtCompound::new();
+        generated.put_compound(
+            "SpawnData",
+            expected.get_compound("SpawnData").unwrap().clone(),
+        );
+        generated.put_list("SpawnPotentials", Vec::new());
+        prepare_update_tag(&mut generated);
+        assert_eq!(generated, expected);
+
+        generated.put_int(DELAY_TAG, 71);
+        prepare_update_tag(&mut generated);
+        assert_eq!(generated.get_short(DELAY_TAG), Some(71));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn configured_slime_keeps_its_size_after_reload() -> Result<(), Box<dyn std::error::Error>>

@@ -267,6 +267,7 @@ fn interpolate(
         return false;
     }
 
+    crate::platform::checkpoint();
     let plane = GRID_X * grid.size_y;
     let mut jobs = [const { None }; LANES];
     let mut pending = 0;
@@ -397,6 +398,8 @@ fn initialize() -> Result<(), Box<dyn Error>> {
 pub struct Session;
 
 pub fn start() -> Session {
+    #[cfg(feature = "terrain")]
+    let _ = pumpkin_util::noise::perlin::spe::CHECKPOINT.set(crate::platform::checkpoint);
     if let Err(e) = initialize() {
         tracing::warn!("SPE density unavailable ({e}), using the PPU");
     }

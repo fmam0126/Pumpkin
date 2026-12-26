@@ -1,5 +1,5 @@
-use super::ChunkPos;
 use super::chunk_state::StagedChunkEnum;
+use super::{ChunkPos, HashSetType};
 use slotmap::{Key, SlotMap, new_key_type};
 
 #[derive(Clone, Debug)]
@@ -49,6 +49,25 @@ pub struct DAG {
 }
 
 impl DAG {
+    pub fn reachable_from(&self, roots: impl Iterator<Item = NodeKey>) -> HashSetType<NodeKey> {
+        let mut pending: Vec<_> = roots.collect();
+        let mut seen = HashSetType::default();
+        while let Some(task) = pending.pop() {
+            let Some(node) = self.nodes.get(task) else {
+                continue;
+            };
+            if !seen.insert(task) {
+                continue;
+            }
+            let mut edge = node.edge;
+            while let Some(next) = self.edges.get(edge) {
+                pending.push(next.to);
+                edge = next.next;
+            }
+        }
+        seen
+    }
+
     pub fn fast_drop_node(&mut self, node: NodeKey) {
         if let Some(removed_node) = self.nodes.remove(node) {
             let mut edge = removed_node.edge;

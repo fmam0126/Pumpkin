@@ -32,14 +32,21 @@ impl WalkNodeEvaluator {
     pub fn get_floor_level(&self, pos: &BlockPos) -> f64 {
         self.base.context.as_ref().map_or_else(
             || f64::from(pos.0.y),
-            |ctx| {
-                if (self.base.can_float || self.is_amphibious) && ctx.is_water(pos) {
-                    f64::from(pos.0.y) + 0.5
-                } else {
-                    ctx.get_floor_level(pos)
-                }
-            },
+            |ctx| ctx.walk_floor(pos, self.base.can_float || self.is_amphibious),
         )
+    }
+
+    #[cfg(not(any(test, target_vendor = "ps3")))]
+    fn cached_floor_level(&self, pos: &BlockPos) -> f64 {
+        self.get_floor_level(pos)
+    }
+
+    #[cfg(any(test, target_vendor = "ps3"))]
+    fn cached_floor_level(&mut self, pos: &BlockPos) -> f64 {
+        if let Some(ctx) = self.base.context.as_mut() {
+            return ctx.cached_walk_floor(pos, self.base.can_float || self.is_amphibious);
+        }
+        self.get_floor_level(pos)
     }
 
     #[must_use]
@@ -143,7 +150,7 @@ impl WalkNodeEvaluator {
         travel_direction: BlockDirection,
         block_path_type_current: PathType,
     ) -> Option<Node> {
-        let max_y_target = self.get_floor_level(&BlockPos::new(x, y, z));
+        let max_y_target = self.cached_floor_level(&BlockPos::new(x, y, z));
         if max_y_target - node_height > self.get_mob_jump_height() {
             return None;
         }
@@ -221,12 +228,12 @@ impl WalkNodeEvaluator {
         let center_x = f64::from(x) - f64::from(travel_direction.to_offset().x) + 0.5;
         let center_z = f64::from(z) - f64::from(travel_direction.to_offset().z) + 0.5;
         let half_width = f64::from(mob_data.width) / 2.0;
-        let floor_below = self.get_floor_level(&BlockPos::new(
+        let floor_below = self.cached_floor_level(&BlockPos::new(
             center_x.floor() as i32,
             y + 1,
             center_z.floor() as i32,
         ));
-        let floor_above = self.get_floor_level(&node_above.pos);
+        let floor_above = self.cached_floor_level(&node_above.pos);
         let grow = BoundingBox::new(
             Vector3::new(
                 center_x - half_width,
@@ -524,7 +531,7 @@ impl NodeEvaluator for WalkNodeEvaluator {
             0
         };
 
-        let pos_height = self.get_floor_level(&current.pos);
+        let pos_height = self.cached_floor_level(&current.pos);
 
         self.reusable_neighbors.fill(None);
 

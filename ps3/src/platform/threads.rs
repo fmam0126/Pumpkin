@@ -11,7 +11,7 @@ use std::{
     ffi::{c_char, c_void},
     io, ptr,
     sync::atomic::{
-        AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -28,6 +28,7 @@ static KEYS: Mutex<[Option<Option<Destructor>>; MAX_KEYS]> = Mutex::new([None; M
 
 struct Thread {
     stack: AtomicU64,
+    ticker: AtomicBool,
     errno: AtomicI32,
     semaphore: AtomicU32,
     values: [AtomicPtr<c_void>; MAX_KEYS],
@@ -36,33 +37,47 @@ struct Thread {
 static THREADS: [Thread; MAX_THREADS] = [const {
     Thread {
         stack: AtomicU64::new(0),
+        ticker: AtomicBool::new(false),
         errno: AtomicI32::new(0),
         semaphore: AtomicU32::new(0),
         values: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_KEYS],
     }
 }; MAX_THREADS];
 
+// A hint per 64 KiB stack region avoids scanning the TLS arrays on every
+// lookup. A colliding address or a reused slot must still match the live stack.
+static STACK_HINTS: [AtomicU8; 1024] = [const { AtomicU8::new(0) }; 1024];
+const _: () = assert!(MAX_THREADS <= u8::MAX as usize + 1);
+
 // The SDK starts secondary threads with r13 = 0. Identify a thread by its
 // disjoint stack instead of taking over the firmware's thread pointer.
 fn index() -> usize {
     let sp: u32;
     unsafe { asm!("mr {}, 1", out(reg) sp, options(nostack, nomem, preserves_flags)) };
-    THREADS
-        .iter()
-        .position(|t| {
-            // Each worker reads its own registration. Slot reuse synchronizes
-            // in register(), so unrelated stack ranges need no acquire barrier.
-            let range = t.stack.load(Relaxed);
-            sp.wrapping_sub((range >> 32) as u32) < range as u32
-        })
-        .unwrap_or_else(|| {
-            syscalls::sys_tty_write("Unknown PPU thread stack\n");
-            abort()
-        })
+    let matches = |t: &Thread| {
+        // Slot reuse synchronizes in register(). Only this thread owns its stack.
+        let range = t.stack.load(Relaxed);
+        sp.wrapping_sub((range >> 32) as u32) < range as u32
+    };
+    let hint = &STACK_HINTS[(sp >> 16) as usize % STACK_HINTS.len()];
+    let cached = usize::from(hint.load(Relaxed));
+    if matches(&THREADS[cached]) {
+        return cached;
+    }
+    let i = THREADS.iter().position(matches).unwrap_or_else(|| {
+        syscalls::sys_tty_write("Unknown PPU thread stack\n");
+        abort()
+    });
+    hint.store(i as u8, Relaxed);
+    i
 }
 
 fn current() -> &'static Thread {
     &THREADS[index()]
+}
+
+pub(crate) fn mark_ticker() {
+    current().ticker.store(true, Relaxed);
 }
 
 pub(crate) fn register() -> io::Result<()> {
@@ -117,6 +132,7 @@ fn unregister() {
         entry.store(ptr::null_mut(), Relaxed);
     }
     unsafe { raw::sys_semaphore_destroy(thread.semaphore.load(Relaxed)) };
+    thread.ticker.store(false, Relaxed);
     thread.stack.store(0, Release);
 }
 
@@ -155,19 +171,34 @@ extern "C" fn pthread_key_delete(key: u32) -> i32 {
 
 // Yielding to another runnable worker can keep both PPU contexts busy
 // indefinitely. Align brief sleeps to the same timebase on every thread.
-// At 79.8 MHz this leaves up to 1.23 ms free every 13.14 ms.
+// At 79.8 MHz the ticker wakes about 205 us before the other workers.
+// This avoids queuing it behind both generation workers on every wake.
 const PERIOD_TICKS: u64 = 1 << 20;
-const IDLE_TICKS: u64 = PERIOD_TICKS * 3 / 32;
+const TICKER_IDLE: u64 = PERIOD_TICKS * 3 / 32;
+const WORKER_IDLE: u64 = PERIOD_TICKS * 7 / 64;
 const YIELD_US: u64 = 500;
+
+#[cfg(feature = "density")]
+#[inline]
+pub(crate) fn checkpoint() {
+    cooperate(0);
+}
 
 #[inline(always)]
 fn cooperate(min_us: u64) {
     let phase = syscalls::sys_time_get_timebase() & (PERIOD_TICKS - 1);
-    if phase < IDLE_TICKS {
-        let remaining = ((IDLE_TICKS - phase) * 1_000_000).div_ceil(super::timebase_frequency());
-        syscalls::sys_timer_usleep(remaining.max(min_us));
-    } else if min_us != 0 {
-        syscalls::sys_timer_usleep(min_us);
+    let mut delay = min_us;
+    if phase < WORKER_IDLE {
+        let end = if current().ticker.load(Relaxed) {
+            TICKER_IDLE
+        } else {
+            WORKER_IDLE
+        };
+        let remaining = end.saturating_sub(phase) * 1_000_000;
+        delay = delay.max(remaining.div_ceil(super::timebase_frequency()));
+    }
+    if delay != 0 {
+        syscalls::sys_timer_usleep(delay);
     }
 }
 

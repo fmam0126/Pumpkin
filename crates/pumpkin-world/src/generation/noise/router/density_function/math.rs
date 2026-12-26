@@ -107,6 +107,23 @@ impl Linear {
     }
 }
 
+// The scalar PPU min/max path has three branches per sample. Select the
+// second input on ties and the non-NaN input for unordered pairs, as before.
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+#[inline]
+fn extrema<const MIN: bool>(buffer: &mut [f32], input: &[f32]) -> bool {
+    use core::simd::{Select, cmp::SimdPartialOrd, num::SimdFloat};
+    let (([], dst, []), ([], src, [])) = (buffer.as_simd_mut::<4>(), input.as_simd::<4>()) else {
+        return false;
+    };
+    for (value, &b) in dst.iter_mut().zip(src) {
+        let a = *value;
+        let first = if MIN { a.simd_lt(b) } else { a.simd_gt(b) };
+        *value = (first | (b.is_nan() & !a.is_nan())).select(a, b);
+    }
+    true
+}
+
 pub struct Binary {
     pub(crate) input1_index: usize,
     pub(crate) input2_index: usize,
@@ -273,11 +290,19 @@ impl StaticChunkNoiseFunctionComponentImpl for Binary {
                 }
             }
             BinaryOperation::Min => {
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                if extrema::<true>(buffer, &input2) {
+                    return;
+                }
                 for (value, &input2) in buffer.iter_mut().zip(input2.iter()) {
                     *value = value.min(input2);
                 }
             }
             BinaryOperation::Max => {
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                if extrema::<false>(buffer, &input2) {
+                    return;
+                }
                 for (value, &input2) in buffer.iter_mut().zip(input2.iter()) {
                     *value = value.max(input2);
                 }
@@ -367,6 +392,19 @@ impl StaticChunkNoiseFunctionComponentImpl for Unary {
             buffer,
             volume,
         );
+        // The PPU would dispatch the full unary operation for every ridge sample.
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if matches!(
+            self.data.operation,
+            pumpkin_data::noise_router::UnaryOperation::Abs
+        ) && let ([], lanes, []) = buffer.as_simd_mut::<4>()
+        {
+            use core::simd::num::SimdFloat;
+            for v in lanes {
+                *v = v.abs();
+            }
+            return;
+        }
         for value in buffer.iter_mut() {
             *value = self.data.apply_density(*value);
         }

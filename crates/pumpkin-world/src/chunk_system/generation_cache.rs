@@ -97,6 +97,65 @@ pub(crate) struct SurfaceBiomeNeighborhood {
     has_multiple_biomes: bool,
 }
 
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+pub(crate) struct SurfaceBiomeMask {
+    bottom: i32,
+    layers: Box<[u64]>,
+}
+
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+impl SurfaceBiomeMask {
+    // A chunk has four quart samples on each axis. The fuzzy lookup can
+    // also pick the last sample to the west/north or the first to the east/south.
+    const SIDE: usize = crate::chunk::palette::BiomePalette::SIZE + 2;
+
+    pub(crate) fn new(neighbors: &SurfaceBiomeNeighborhood, biomes: &[&Biome]) -> Option<Self> {
+        let center = neighbors.palettes[4].as_ref()?;
+        let bottom = center.bottom_quart_y;
+        let mut layers = vec![0; center.height_quarts].into_boxed_slice();
+        for x in 0..Self::SIDE {
+            for z in 0..Self::SIDE {
+                let bit = 1u64 << (x * Self::SIDE + z);
+                let qx = biome_coords::from_chunk(neighbors.center_x) + x as i32 - 1;
+                let qz = biome_coords::from_chunk(neighbors.center_z) + z as i32 - 1;
+                for (dy, layer) in layers.iter_mut().enumerate() {
+                    let id = neighbors.get_biome_id(qx, bottom + dy as i32, qz)?;
+                    if biomes.iter().any(|b| b.id == id) {
+                        *layer |= bit;
+                    }
+                }
+            }
+        }
+        Some(Self { bottom, layers })
+    }
+
+    fn pair(&self, y: i32) -> (u64, u64) {
+        let lower = biome_coords::from_block(y - 2) - self.bottom;
+        let layer = |q: i32| self.layers[q.clamp(0, self.layers.len() as i32 - 1) as usize];
+        (layer(lower), layer(lower + 1))
+    }
+
+    pub(crate) fn may_match(&self, y: i32) -> bool {
+        let (a, b) = self.pair(y);
+        a | b != 0
+    }
+
+    /// Only mixed cells need the seeded corner distances in `get_biome_blend`.
+    #[inline]
+    pub(crate) fn test(&self, x: i32, y: i32, z: i32) -> Option<bool> {
+        let local = |v: i32| (biome_coords::from_block((v & 15) - 2) + 1) as usize;
+        let square = (0b11u64 | (0b11 << Self::SIDE)) << (local(x) * Self::SIDE + local(z));
+        let (a, b) = self.pair(y);
+        if (a | b) & square == 0 {
+            Some(false)
+        } else if a & b & square == square {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
 impl SurfaceBiomeNeighborhood {
     #[must_use]
     pub(crate) fn new(center_x: i32, center_z: i32) -> Self {
@@ -816,7 +875,7 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chunk, SurfaceBiomeNeighborhood};
+    use super::{Chunk, SurfaceBiomeMask, SurfaceBiomeNeighborhood};
     use crate::chunk::ChunkData;
     use pumpkin_data::biome::Biome;
 
@@ -832,5 +891,39 @@ mod tests {
             Some(Biome::DESERT.id)
         );
         assert_eq!(neighborhood.get_biome_id(13 * 4, -16, -4 * 4), None);
+    }
+
+    #[test]
+    fn surface_mask_keeps_fuzzy_borders_and_clamps_the_bottom_layer() -> Result<(), &'static str> {
+        let mut neighbors = SurfaceBiomeNeighborhood::new(-1, 0);
+        for cx in -2..=0 {
+            for cz in -1..=1 {
+                let chunk = ChunkData::empty_sync(cx, cz);
+                for x in 0..4 {
+                    for z in 0..4 {
+                        let id = if cx == -1 && cz == 0 {
+                            Biome::DESERT.id
+                        } else {
+                            Biome::PLAINS.id
+                        };
+                        chunk.section.set_relative_biome(x, 0, z, id);
+                        chunk.section.set_relative_biome(x, 1, z, Biome::PLAINS.id);
+                    }
+                }
+                assert!(neighbors.push_chunk(&Chunk::Level(chunk)));
+            }
+        }
+        let mask = SurfaceBiomeMask::new(&neighbors, &[&Biome::DESERT])
+            .ok_or("incomplete neighborhood")?;
+        assert!(mask.may_match(-64));
+        assert!(mask.may_match(-62));
+        assert!(!mask.may_match(-58));
+        assert_eq!(mask.test(-8, -64, 8), Some(true));
+        assert_eq!(mask.test(-8, -62, 8), None);
+        assert_eq!(mask.test(-8, -58, 8), Some(false));
+        for (x, z) in [(-16, 0), (-15, 8), (-2, 8), (-1, 15), (-8, 14)] {
+            assert_eq!(mask.test(x, -64, z), None);
+        }
+        Ok(())
     }
 }

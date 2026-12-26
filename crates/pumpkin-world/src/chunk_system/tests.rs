@@ -517,7 +517,124 @@ fn center_chunk_pyramid_prioritized_ahead_of_outer_rings() {
 }
 
 #[test]
-fn ps3_breaks_only_full_stage_ties_toward_a_single_ticket() {
+fn ps3_unblocks_surface_before_finishing_a_ring_of_noise() {
+    let mut levels = ChunkLevel::default();
+    let center = ChunkPos::new(4, 0);
+    let inner = ChunkPos::new(-3, 0);
+    let border = ChunkPos::new(-4, 0);
+    let level = ChunkLoading::FULL_CHUNK_LEVEL;
+    levels.insert(center, level - 3);
+    levels.insert(inner, level + 4);
+    levels.insert(border, level + 5);
+    let mut focus = schedule::QueueFocus::default();
+    let priority = GenerationSchedule::calc_priority;
+    let noise =
+        |focus: &schedule::QueueFocus| priority(&levels, focus, inner, StagedChunkEnum::Noise);
+    let biomes =
+        |focus: &schedule::QueueFocus| priority(&levels, focus, border, StagedChunkEnum::Biomes);
+
+    assert!(noise(&focus) < biomes(&focus));
+    focus.update_center(&levels);
+    assert!(biomes(&focus) < noise(&focus));
+    assert!(priority(&levels, &focus, inner, StagedChunkEnum::Surface) < biomes(&focus));
+}
+
+#[test]
+fn ps3_finishes_one_noise_edge_without_reordering_decoration() {
+    let mut levels = ChunkLevel::default();
+    let center = ChunkPos::new(-8, -8);
+    let north = center.add_raw(2, -7);
+    let south = center.add_raw(-2, 7);
+    let northwest = center.add_raw(-5, -7);
+    let west = center.add_raw(-7, 0);
+    let level = ChunkLoading::FULL_CHUNK_LEVEL;
+    levels.insert(center, level - 3);
+    for pos in [north, south, northwest, west] {
+        levels.insert(pos, level + 4);
+    }
+    let mut focus = schedule::QueueFocus::default();
+    focus.update_center(&levels);
+    let before = |focus: &schedule::QueueFocus, a, b, stage| {
+        GenerationSchedule::calc_priority(&levels, focus, a, stage)
+            < GenerationSchedule::calc_priority(&levels, focus, b, stage)
+    };
+    for stage in [
+        StagedChunkEnum::StructureStart,
+        StagedChunkEnum::StructureReferences,
+        StagedChunkEnum::Noise,
+    ] {
+        assert!(before(&focus, north, south, stage));
+        assert!(before(&focus, northwest, west, stage));
+    }
+    for stage in [
+        StagedChunkEnum::Carvers,
+        StagedChunkEnum::Features,
+        StagedChunkEnum::Lighting,
+        StagedChunkEnum::Spawn,
+    ] {
+        assert!(before(&focus, south, north, stage));
+        assert!(before(&focus, west, northwest, stage));
+    }
+    let unfocused = schedule::QueueFocus::default();
+    assert!(before(&unfocused, south, north, StagedChunkEnum::Noise));
+    assert!(before(&unfocused, west, northwest, StagedChunkEnum::Noise));
+}
+
+#[test]
+fn ps3_only_waits_for_overlapping_live_decoration() {
+    let mut graph = DAG::default();
+    let mut holders = HashMap::new();
+    let levels = ChunkLevel::default();
+    let focus = schedule::QueueFocus::default();
+    let origin = ChunkPos::new(-1, 2);
+    let next = origin.add_raw(2, 2);
+    let stage = StagedChunkEnum::Features;
+    let mut holder = ChunkHolder {
+        current_stage: StagedChunkEnum::Surface,
+        dependency_stage: stage,
+        ..ChunkHolder::default()
+    };
+    let first = graph.nodes.insert(Node::new(origin, stage));
+    holder.tasks[stage as usize] = first;
+    holders.insert(origin, holder);
+    let far = graph
+        .nodes
+        .insert(Node::new(origin.add_raw(9, 9), StagedChunkEnum::Empty));
+    let missing = graph
+        .nodes
+        .insert(Node::new(origin, StagedChunkEnum::Carvers));
+    graph.add_edge(missing, first);
+    let affected = graph.reachable_from(std::iter::once(missing));
+    assert!(GenerationSchedule::decoration_ready(
+        &holders, &levels, &focus, next, &affected
+    ));
+
+    let unrelated = graph.reachable_from(std::iter::once(far));
+    let ready =
+        |map: &_, pos| GenerationSchedule::decoration_ready(map, &levels, &focus, pos, &unrelated);
+    assert!(!ready(&holders, next));
+    assert!(ready(&holders, origin.add_raw(3, 2)));
+    assert!(ready(&holders, origin.add_raw(-1, 0)));
+    let refused = origin.add_raw(-2, -2);
+    holders.insert(
+        refused,
+        ChunkHolder {
+            refused: true,
+            ..ChunkHolder::default()
+        },
+    );
+    assert!(ready(&holders, next));
+    holders.remove(&refused);
+    holders.get_mut(&origin).unwrap().dependency_stage = StagedChunkEnum::Carvers;
+    assert!(ready(&holders, next));
+    let holder = holders.get_mut(&origin).unwrap();
+    holder.target_stage = StagedChunkEnum::Full;
+    holder.current_stage = stage;
+    assert!(ready(&holders, next));
+}
+
+#[test]
+fn ps3_uses_distance_only_for_full_stage_ties() {
     let mut levels = ChunkLevel::default();
     let mut focus = schedule::QueueFocus::default();
     let center = ChunkPos::new(-8, -8);

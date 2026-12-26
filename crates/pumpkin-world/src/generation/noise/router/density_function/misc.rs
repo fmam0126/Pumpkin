@@ -585,6 +585,32 @@ impl StaticChunkNoiseFunctionComponentImpl for Slice {
     }
 }
 
+#[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+// Aligned blocks can use the PPU vector unit. Keep the ordinary loop for tails.
+#[inline]
+fn select_range(
+    buffer: &mut [f32],
+    when_in: &[f32],
+    when_out: &[f32],
+    min_inc: f32,
+    max_exc: f32,
+) -> bool {
+    use core::simd::{Select, Simd, cmp::SimdPartialOrd};
+    let (([], dst, []), ([], inside, []), ([], outside, [])) = (
+        buffer.as_simd_mut::<4>(),
+        when_in.as_simd::<4>(),
+        when_out.as_simd::<4>(),
+    ) else {
+        return false;
+    };
+    let low = Simd::splat(min_inc);
+    let high = Simd::splat(max_exc);
+    for ((value, &a), &b) in dst.iter_mut().zip(inside).zip(outside) {
+        *value = (value.simd_ge(low) & value.simd_lt(high)).select(a, b);
+    }
+    true
+}
+
 pub struct RangeChoice {
     pub(crate) input_index: usize,
     pub(crate) when_in_index: usize,
@@ -703,6 +729,10 @@ impl StaticChunkNoiseFunctionComponentImpl for RangeChoice {
             &mut when_out,
             volume,
         );
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        if select_range(buffer, &when_in, &when_out, min_inc, max_exc) {
+            return;
+        }
         for ((value, &when_in), &when_out) in
             buffer.iter_mut().zip(when_in.iter()).zip(when_out.iter())
         {

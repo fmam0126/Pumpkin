@@ -1,5 +1,5 @@
 use pumpkin_data::{
-    Block, BlockState,
+    Block, BlockState, BlockStateId,
     fluid::Fluid,
     tag::{self, Taggable},
 };
@@ -16,7 +16,14 @@ use crate::{
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
+#[cfg(any(test, target_vendor = "ps3"))]
+const STATE_SLOTS: usize = 64;
+
 pub struct PathfindingContext {
+    #[cfg(any(test, target_vendor = "ps3"))]
+    state_types: Box<[Option<(BlockStateId, PathType)>]>,
+    #[cfg(any(test, target_vendor = "ps3"))]
+    floors: Vec<Option<(BlockPos, bool, f64)>>,
     path_type_cache: Option<PathTypeCache>,
     mob_position: Vector3<i32>,
     world: Arc<World>,
@@ -26,17 +33,16 @@ pub struct PathfindingContext {
 impl PathfindingContext {
     #[must_use]
     pub fn new(mob_position: Vector3<i32>, world: Arc<World>) -> Self {
-        Self {
-            path_type_cache: Some(PathTypeCache::new()),
-            mob_position,
-            world,
-            collision_cache: FxHashMap::default(),
-        }
+        Self::with_cache(mob_position, world, PathTypeCache::new())
     }
 
     #[must_use]
     pub fn with_cache(mob_position: Vector3<i32>, world: Arc<World>, cache: PathTypeCache) -> Self {
         Self {
+            #[cfg(any(test, target_vendor = "ps3"))]
+            state_types: vec![None; STATE_SLOTS].into_boxed_slice(),
+            #[cfg(any(test, target_vendor = "ps3"))]
+            floors: Vec::new(),
             path_type_cache: Some(cache),
             mob_position,
             world,
@@ -71,6 +77,9 @@ impl PathfindingContext {
             return pt;
         }
 
+        #[cfg(any(test, target_vendor = "ps3"))]
+        let pt = self.cached_state_type(pos);
+        #[cfg(not(any(test, target_vendor = "ps3")))]
         let pt = self.compute_path_type_from_state(pos);
 
         if let Some(ref mut cache) = self.path_type_cache {
@@ -80,12 +89,30 @@ impl PathfindingContext {
         pt
     }
 
+    // Only the raw classification depends solely on the state. Neighbor danger
+    // and mob-specific door and rail checks still run at their own coordinates.
+    #[cfg(any(test, target_vendor = "ps3"))]
+    fn cached_state_type(&mut self, pos: Vector3<i32>) -> PathType {
+        let id = self.world.get_block_state_id(&pos.as_blockpos());
+        let slot = usize::from(id.as_u16()) % STATE_SLOTS;
+        if let Some((key, kind)) = self.state_types[slot]
+            && key == id
+        {
+            return kind;
+        }
+
+        let kind = self.path_type_for_state(id);
+        self.state_types[slot] = Some((id, kind));
+        kind
+    }
+
     #[must_use]
     pub fn compute_path_type_from_state(&self, pos: Vector3<i32>) -> PathType {
-        let block_pos = pos.as_blockpos();
-        let state_id = self.world.get_block_state_id(&block_pos);
-        let block = Block::from_state_id(state_id);
-        let state = BlockState::from_id(state_id);
+        self.path_type_for_state(self.world.get_block_state_id(&pos.as_blockpos()))
+    }
+
+    fn path_type_for_state(&self, state_id: BlockStateId) -> PathType {
+        let (block, state) = BlockState::from_id_with_block(state_id);
 
         if state.is_air() {
             return PathType::Open;
@@ -171,7 +198,11 @@ impl PathfindingContext {
             };
         }
 
-        if !self.is_pathfindable(&block_pos, PathComputationType::Land) {
+        if !self
+            .world
+            .block_registry
+            .is_pathfindable(block, state, PathComputationType::Land)
+        {
             return PathType::Blocked;
         }
 
@@ -243,13 +274,50 @@ impl PathfindingContext {
 
     #[must_use]
     pub fn get_floor_level(&self, pos: &BlockPos) -> f64 {
+        self.walk_floor(pos, false)
+    }
+
+    pub(super) fn walk_floor(&self, pos: &BlockPos, floats: bool) -> f64 {
+        self.loaded_floor(pos, floats)
+            .unwrap_or_else(|| f64::from(pos.down().0.y))
+    }
+
+    fn loaded_floor(&self, pos: &BlockPos, floats: bool) -> Option<f64> {
+        if floats && self.is_water(pos) {
+            return Some(f64::from(pos.0.y) + 0.5);
+        }
         let target = pos.down();
-        let state = self.world.get_block_state(&target);
+        let state = BlockState::from_id(self.world.get_block_state_id_if_loaded(&target)?);
         let max_y = state
             .get_block_collision_shapes_at(&target)
             .map(|s| s.max.y)
             .fold(0.0f64, f64::max);
-        f64::from(target.0.y) + max_y
+        Some(f64::from(target.0.y) + max_y)
+    }
+
+    #[cfg(any(test, target_vendor = "ps3"))]
+    pub(super) fn cached_walk_floor(&mut self, pos: &BlockPos, floats: bool) -> f64 {
+        // Nearby searches revisit the same 8 x 8 columns at several heights.
+        // Keep one entry per slot for this search only. Unloaded air is transient.
+        const WIDTH: usize = 8;
+        const HEIGHT: usize = 4;
+        let x = pos.0.x as usize % WIDTH;
+        let z = pos.0.z as usize % WIDTH;
+        let slot = (x * WIDTH + z) * HEIGHT + pos.0.y as usize % HEIGHT;
+        if self.floors.is_empty() {
+            self.floors.resize(WIDTH * WIDTH * HEIGHT, None);
+        }
+        if let Some((key, water, y)) = self.floors[slot]
+            && key == *pos
+            && water == floats
+        {
+            return y;
+        }
+        let Some(y) = self.loaded_floor(pos, floats) else {
+            return f64::from(pos.down().0.y);
+        };
+        self.floors[slot] = Some((*pos, floats, y));
+        y
     }
 
     pub fn has_collision(&mut self, bb: &BoundingBox) -> bool {
@@ -322,5 +390,10 @@ impl PathfindingContext {
             cache.clear();
         }
         self.collision_cache.clear();
+        #[cfg(any(test, target_vendor = "ps3"))]
+        {
+            self.state_types.fill(None);
+            self.floors.clear();
+        }
     }
 }

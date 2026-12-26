@@ -1,17 +1,28 @@
 //! Limit fields and ordinary Perlin batches share the same corner and rounding code.
 //! The lanes evaluate the near and far Z corners of one point.
 use crate::{
-    kernel::{FESD, FRDS, convert, lerp, round},
+    kernel::{FESD, FRDS, convert, lerp, round, round_batch},
     terrain_layout::{
-        AMP, COORD_SHIFT, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, MAX_Y, NOISE_IN, NOISE_OUT, OCTAVES,
-        PAGE, REFRESH, ROW_BITS, TABLES, X, Y, Z,
+        AMP, COORD_SHIFT, FLAT_CACHE, FLAT_PAGE, GRAD, GRID, LAYER_COUNT, MAX_Y, NOISE_IN,
+        NOISE_OUT, PAGE, REFRESH, ROW_BITS, TABLES, X, Y, Z,
     },
 };
 use ps3_spu_asm::{AsmError, Reg, SpuAsm, channels, mfc, regs::*};
 
-fn lookup(a: &mut SpuAsm, dst: Reg, table: Reg, index: Reg) {
-    a.andi(r50, index, 255).shli(r50, r50, 2);
-    a.lqx(dst, table, r50).rotqby(dst, dst, r50);
+// Each entry supplies a destination, a table index and a scratch register.
+fn lookup(a: &mut SpuAsm, table: Reg, entries: &[(Reg, Reg, Reg)]) {
+    for &(_, index, offset) in entries {
+        a.andi(offset, index, 255);
+    }
+    for &(_, _, offset) in entries {
+        a.shli(offset, offset, 2);
+    }
+    for &(dst, _, offset) in entries {
+        a.lqx(dst, table, offset);
+    }
+    for &(dst, _, offset) in entries {
+        a.rotqby(dst, dst, offset);
+    }
 }
 
 fn alpha(a: &mut SpuAsm, dst: Reg, axis: Reg) {
@@ -99,11 +110,12 @@ pub fn assemble(managed: bool) -> Result<Vec<u8>, AsmError> {
     }
     a.bind_label(cached).ila(r29, INPUT + (TABLES * 4) as u32);
     a.mov(r11, r92)
-        .il(r89, OCTAVES as i16)
         .il(r90, GRID as i16)
         .il(r91, GRID as i16)
         .mov(r19, r6);
-    a.mfc_wait_tag(r1, r15).br(evaluate);
+    a.mfc_wait_tag(r1, r15)
+        .lqd(r89, r6, (LAYER_COUNT * 4) as i16)
+        .br(evaluate);
 
     // Normal-noise tables have their own local-store range. A surface job
     // can never evict the limit tables, even if the reply is late.
@@ -161,34 +173,63 @@ pub fn assemble(managed: bool) -> Result<Vec<u8>, AsmError> {
     a.bind_label(y).lqd(r21, r18, (Y * 4) as i16);
     alpha(&mut a, r25, r21);
     a.a(r37, r28, r21).a(r38, r20, r21);
-    lookup(&mut a, r39, r29, r37);
-    lookup(&mut a, r40, r29, r38);
+    lookup(&mut a, r29, &[(r39, r37, r41), (r40, r38, r42)]);
     a.shufb(r44, r20, r21, r80);
 
     // Each gradient has two signed unit components. Select those terms from
     // [x, y, z, z-1] and its negation, avoiding all multiplies by 0 or ±1.
-    for (dst, pair, upper, mask) in [
-        (r52, r39, false, r81),
-        (r53, r40, false, r82),
-        (r54, r39, true, r83),
-        (r55, r40, true, r84),
-    ] {
-        if upper {
-            a.a(r41, pair, r22);
-        } else {
-            a.rotmi(r41, pair, -8).a(r41, r41, r22);
-        }
-        lookup(&mut a, r42, r27, r41);
-        a.shufb(r42, r42, r42, r85).or(r42, r42, r86);
-        a.shufb(r45, r44, r22, mask).xor(r46, r45, r71);
-        a.shufb(r47, r45, r46, r42).rotqbyi(r48, r47, 4);
-        convert(&mut a, FESD, r47, r47);
-        convert(&mut a, FESD, r48, r48);
-        a.dfa(dst, r47, r48);
-        round(&mut a, dst);
+    // Four independent corners share the displacement vectors. Group the
+    // loads, conversions and sums to overlap their instruction latencies.
+    let corners = [
+        (r52, r81, r98, r99, r100),
+        (r53, r82, r101, r102, r103),
+        (r54, r83, r104, r105, r106),
+        (r55, r84, r107, r108, r109),
+    ];
+    a.rotmi(r52, r39, -8).rotmi(r53, r40, -8);
+    a.a(r54, r39, r22).a(r55, r40, r22);
+    a.a(r52, r52, r22).a(r53, r53, r22);
+    for (_, mask, _, pos, _) in corners {
+        a.shufb(pos, r44, r22, mask);
     }
-    lerp(&mut a, r56, r52, r53, r24);
-    lerp(&mut a, r57, r54, r55, r24);
+    lookup(
+        &mut a,
+        r27,
+        &corners.map(|(dst, _, off, _, _)| (dst, dst, off)),
+    );
+    for (_, _, _, pos, neg) in corners {
+        a.xor(neg, pos, r71);
+    }
+    for (dst, _, _, _, _) in corners {
+        a.shufb(dst, dst, dst, r85);
+    }
+    for (dst, _, _, _, _) in corners {
+        a.or(dst, dst, r86);
+    }
+    for (dst, _, terms, pos, neg) in corners {
+        a.shufb(terms, pos, neg, dst);
+    }
+    for (_, _, terms, _, neg) in corners {
+        a.rotqbyi(neg, terms, 4);
+    }
+    for (_, _, terms, _, _) in corners {
+        convert(&mut a, FESD, terms, terms);
+    }
+    for (_, _, _, _, neg) in corners {
+        convert(&mut a, FESD, neg, neg);
+    }
+    for (dst, _, terms, _, neg) in corners {
+        a.dfa(dst, terms, neg);
+    }
+    round_batch(&mut a, &corners.map(|(dst, _, a, b, c)| (dst, a, b, c)));
+
+    let x_pair = [(r56, r98, r99, r100), (r57, r101, r102, r103)];
+    a.dfs(r56, r53, r52).dfs(r57, r55, r54);
+    round_batch(&mut a, &x_pair);
+    a.dfm(r56, r56, r24).dfm(r57, r57, r24);
+    round_batch(&mut a, &x_pair);
+    a.dfa(r56, r52, r56).dfa(r57, r54, r57);
+    round_batch(&mut a, &x_pair);
     lerp(&mut a, r58, r56, r57, r25);
     a.rotqbyi(r59, r58, 8);
     lerp(&mut a, r60, r58, r59, r26);

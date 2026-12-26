@@ -474,30 +474,32 @@ impl InterpolatedNoiseSampler {
     }
 
     fn sample_fields(&self, volume: &DensityVolume, buffer: &mut [f32], limits: [&mut [f32]; 2]) {
-        let mut main = || {
-            self.main_noise.add_to_volume(
-                buffer,
-                volume,
-                self.main_xz_multiplier,
-                self.main_y_multiplier,
-                1.0,
-            );
-        };
         let stacks = [&self.min_limit_noise, &self.max_limit_noise];
         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
         {
-            use crate::generation::noise::spe::{LimitFields, SAMPLE_NOISE};
+            use crate::generation::noise::spe::{BlendedField, SAMPLE_NOISE};
             if let Some(run) = SAMPLE_NOISE.get() {
-                let job = LimitFields {
-                    stacks,
-                    volume,
+                let [low, high] = stacks.map(|stack| BlendedField {
+                    stack,
                     xz_scale: self.xz_multiplier,
                     y_scale: self.y_multiplier,
+                });
+                let main = BlendedField {
+                    stack: &self.main_noise,
+                    xz_scale: self.main_xz_multiplier,
+                    y_scale: self.main_y_multiplier,
                 };
-                return run(&job, limits, &mut main);
+                let [first, second] = limits;
+                return run(volume, [low, high, main], [first, second, buffer]);
             }
         }
-        main();
+        self.main_noise.add_to_volume(
+            buffer,
+            volume,
+            self.main_xz_multiplier,
+            self.main_y_multiplier,
+            1.0,
+        );
         for (dst, stack) in limits.into_iter().zip(stacks) {
             stack.add_to_volume(dst, volume, self.xz_multiplier, self.y_multiplier, 1.0);
         }

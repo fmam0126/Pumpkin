@@ -47,6 +47,37 @@ impl QueueFocus {
             .filter(|_| centers.next().is_none());
     }
 
+    fn terrain_edge(&self, pos: ChunkPos, stage: StagedChunkEnum) -> Option<u32> {
+        let center = self.center?;
+        if !self.urgent.is_empty()
+            || !matches!(
+                stage,
+                StagedChunkEnum::StructureStart
+                    | StagedChunkEnum::StructureReferences
+                    | StagedChunkEnum::Noise
+            )
+        {
+            return None;
+        }
+
+        let dx = pos.x.abs_diff(center.x);
+        let dz = pos.y.abs_diff(center.y);
+        // The first decoration pass on the west side also needs the north
+        // corner of its carver neighborhood before any overlapping pass can run.
+        let corner = (2 * StagedChunkEnum::Features.get_read_radius()) as u32;
+        Some(
+            if pos.x < center.x && pos.y < center.y && dz >= dx && dz - dx <= corner {
+                0
+            } else if dx >= dz {
+                if pos.x <= center.x { 1 } else { 4 }
+            } else if pos.y < center.y {
+                2
+            } else {
+                3
+            },
+        )
+    }
+
     fn distance_squared(&self, pos: ChunkPos) -> u32 {
         self.center.map_or(0, |center| {
             let dx = pos.x.abs_diff(center.x);
@@ -59,9 +90,11 @@ impl QueueFocus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
     eff_level: i8,
+    #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+    after_biomes: bool,
     rev_stage: u8,
     #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
-    distance_squared: u32,
+    stage_order: u32,
     x: i32,
     z: i32,
 }
@@ -91,6 +124,7 @@ impl Ord for TaskHeapNode {
 }
 
 enum BlockedStage {
+    MissingPortal,
     MissingBiome(Box<str>),
     FailedNoise(std::sync::Weak<crate::generation::generator::WorldGenerator>),
 }
@@ -287,15 +321,20 @@ impl GenerationSchedule {
             | StagedChunkEnum::StructureStart => 4,
             StagedChunkEnum::Biomes | StagedChunkEnum::Empty | StagedChunkEnum::None => 5,
         };
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        let edge = focus.terrain_edge(pos, stage);
         let priority = |eff_level| TaskPriority {
             eff_level,
+            // Surface needs the next ring of biomes. Running the entire noise
+            // ring first leaves no column ready for carvers or decoration.
+            #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+            after_biomes: edge.is_some(),
             rev_stage: u8::MAX - (stage as u8),
             #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
-            // Earlier stages can decorate neighboring chunks. Keep their tie order intact.
-            distance_squared: if stage == StagedChunkEnum::Full {
+            stage_order: if stage == StagedChunkEnum::Full {
                 focus.distance_squared(pos)
             } else {
-                0
+                edge.unwrap_or(0)
             },
             x: pos.x,
             z: pos.y,
@@ -562,7 +601,65 @@ impl GenerationSchedule {
         newly_created
     }
 
+    // Two 3x3 feature passes can write the same blocks even when their centers
+    // are two chunks apart. Honor queue order across the overlap, including
+    // earlier jobs whose carvers have not returned yet.
+    #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+    pub(crate) fn decoration_ready(
+        holders: &HashMap<ChunkPos, ChunkHolder>,
+        levels: &ChunkLevel,
+        focus: &QueueFocus,
+        pos: ChunkPos,
+        blocked: &HashSetType<NodeKey>,
+    ) -> bool {
+        let stage = StagedChunkEnum::Features;
+        let priority = Self::calc_priority(levels, focus, pos, stage);
+        let radius = stage.get_write_radius() * 2;
+        // A refused disk read has no graph node left. A feature pass needs
+        // neighboring carvers, each of which first needs a surface biome rim.
+        let refused = |center: ChunkPos| {
+            let reach = stage.get_read_radius() + StagedChunkEnum::Surface.get_read_radius();
+            (-reach..=reach).any(|x| {
+                (-reach..=reach).any(|z| {
+                    holders
+                        .get(&center.add_raw(x, z))
+                        .is_some_and(|h| h.refused)
+                })
+            })
+        };
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let other = pos.add_raw(dx, dz);
+                if let Some(holder) = holders.get(&other)
+                    && holder.current_stage < stage
+                    && holder.target_stage.max(holder.dependency_stage) >= stage
+                    && !holder.tasks[stage as usize].is_null()
+                    && Self::calc_priority(levels, focus, other, stage) < priority
+                    && !blocked.contains(&holder.tasks[stage as usize])
+                    && !refused(other)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn is_task_ready(&self, pos: ChunkPos, stage: StagedChunkEnum) -> bool {
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        if stage == StagedChunkEnum::Features
+            && !Self::decoration_ready(
+                &self.chunk_map,
+                &self.last_level,
+                &self.focus,
+                pos,
+                &self
+                    .graph
+                    .reachable_from(self.blocked_stages.keys().copied()),
+            )
+        {
+            return false;
+        }
         let read_radius = stage.get_read_radius();
         (-read_radius..=read_radius).all(|dx| {
             (-read_radius..=read_radius).all(|dy| {
@@ -1162,6 +1259,7 @@ impl GenerationSchedule {
                 return false;
             };
             let blocked = match reason {
+                BlockedStage::MissingPortal => level.world_portal.load().is_none(),
                 BlockedStage::MissingBiome(name) => crate::biome::custom::id(name).is_none(),
                 BlockedStage::FailedNoise(generator) => {
                     std::ptr::eq(generator.as_ptr(), Arc::as_ptr(&level.world_gen.load()))
@@ -1184,23 +1282,21 @@ impl GenerationSchedule {
             return;
         }
         // Release requests for blocked chunks and their dependants without generating replacements.
-        let mut pending: Vec<_> = self.blocked_stages.keys().copied().collect();
-        let mut seen = HashSetType::default();
-        let mut blocked = HashSetType::default();
-        while let Some(task) = pending.pop() {
-            let Some(node) = self.graph.nodes.get(task) else {
-                continue;
-            };
-            if !seen.insert(task) {
-                continue;
-            }
-            blocked.insert(node.pos);
-            let mut edge = node.edge;
-            while let Some(next) = self.graph.edges.get(edge) {
-                pending.push(next.to);
-                edge = next.next;
-            }
-        }
+        let blocked = self
+            .graph
+            .reachable_from(self.blocked_stages.keys().copied())
+            .into_iter()
+            .filter_map(|task| {
+                let pos = self.graph.nodes[task].pos;
+                // A pending disk read can still supply an already complete chunk.
+                (self.blocked_stages.contains_key(&task)
+                    || self
+                        .chunk_map
+                        .get(&pos)
+                        .is_some_and(|h| h.current_stage >= StagedChunkEnum::Empty))
+                .then_some(pos)
+            })
+            .collect();
         self.listener.cancel_blocked(&blocked);
     }
 
@@ -1776,6 +1872,16 @@ impl GenerationSchedule {
                             break 'out2;
                         }
 
+                        // Startup can read saved chunks before the world portal exists.
+                        // Keep the neighbors in their holders until generation can run.
+                        let Some(portal) = level.world_portal.load().as_ref().clone() else {
+                            if let Some(n) = self.graph.nodes.get_mut(task.1) {
+                                n.in_flight = false;
+                                self.blocked_stages
+                                    .insert(task.1, BlockedStage::MissingPortal);
+                            }
+                            continue;
+                        };
                         let write_radius = node.stage.get_write_radius();
 
                         // Pre-validate that every chunk in the read area has its data present
@@ -1891,7 +1997,11 @@ impl GenerationSchedule {
                             #[cfg(target_vendor = "ps3")]
                             let started = Instant::now();
                             let result = crate::chunk_system::worker_logic::run_generation(
-                                pos, cache, stage, &level,
+                                pos,
+                                cache,
+                                stage,
+                                &level,
+                                portal.as_ref(),
                             );
                             #[cfg(target_vendor = "ps3")]
                             {

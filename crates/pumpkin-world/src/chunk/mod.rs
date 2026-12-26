@@ -208,6 +208,9 @@ pub struct ChunkSections {
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: std::sync::atomic::AtomicU32,
     pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    #[cfg(any(test, target_vendor = "ps3"))]
+    pub(crate) prepared_biomes:
+        std::sync::Mutex<Option<crate::biome::cached_chunk_resolver::PreparedBiomes>>,
     pub min_y: i32,
 }
 
@@ -487,6 +490,8 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            #[cfg(any(test, target_vendor = "ps3"))]
+            prepared_biomes: std::sync::Mutex::default(),
             min_y,
         }
     }
@@ -512,6 +517,8 @@ impl ChunkSections {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_sections),
+            #[cfg(any(test, target_vendor = "ps3"))]
+            prepared_biomes: std::sync::Mutex::default(),
             min_y,
         }
     }

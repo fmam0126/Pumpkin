@@ -2784,6 +2784,11 @@ impl World {
         tickable: &[&Arc<dyn EntityBase>],
         players: &[Arc<Player>],
     ) -> Option<entity_islands::Islands> {
+        // With one simulation worker, island planning only delays the ordered tick.
+        #[cfg(target_vendor = "ps3")]
+        if rayon::current_num_threads() == 1 {
+            return None;
+        }
         let plan_islands = !entity_islands::plugins_observe_entity_ticks(plugins)
             && !tickable.iter().any(|entity| {
                 entity

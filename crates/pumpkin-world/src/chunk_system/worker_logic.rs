@@ -114,6 +114,14 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
             Chunk::Proto(Box::new(proto))
         } else {
             refresh_heightmaps(&chunk);
+            #[cfg(target_vendor = "ps3")]
+            if level.is_chunk_watched(&pos) {
+                crate::biome::cached_chunk_resolver::CachedChunkBiomeResolver::prepare(
+                    &chunk,
+                    &level.loaded_chunks,
+                    level.biome_zoom_seed(),
+                );
+            }
             Chunk::Level(chunk)
         }
     } else {
@@ -331,20 +339,12 @@ pub fn run_generation(
     mut cache: Cache,
     stage: StagedChunkEnum,
     level: &Level,
+    portal: &dyn crate::world::WorldPortalExt,
 ) -> RecvChunk {
-    let portal = level.world_portal.load_full();
-    let Some(portal_ref) = portal.as_deref() else {
-        error!("Chunk generation FAILED at {pos:?} ({stage:?}): World portal is not initialized");
-        return RecvChunk::GenerationFailure {
-            pos,
-            stage,
-            error: "World portal is not initialized".to_string(),
-        };
-    };
     // Run generation with panic catching
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let generator = level.world_gen.load();
-        if cache.advance(stage, &generator, portal_ref, &level.lighting_config) {
+        if cache.advance(stage, &generator, portal, &level.lighting_config) {
             RecvChunk::Generation(cache)
         } else {
             RecvChunk::NoiseFailed(cache, Arc::downgrade(&generator))

@@ -550,8 +550,44 @@ impl PoiStorage {
         (chunk_x >> 5, chunk_z >> 5)
     }
 
-    fn region_path(&self, rx: i32, rz: i32) -> PathBuf {
-        self.folder.join(format!("r.{rx}.{rz}.mca"))
+    fn region_path(folder: &Path, rx: i32, rz: i32) -> PathBuf {
+        folder.join(format!("r.{rx}.{rz}.mca"))
+    }
+
+    /// Read small regions near spawn before the first tick scans loaded chunks.
+    #[cfg(any(target_vendor = "ps3", test))]
+    pub fn preload_spawn(&mut self, x: i32, z: i32, view_distance: u8) {
+        const MAX_PRELOAD_BYTES: u64 = 64 * 1024;
+        if self.empty_at_open {
+            return;
+        }
+
+        // Include the extra chunk around the view, but touch at most four regions.
+        let radius = (i32::from(view_distance) + 1).min(REGION_SIZE as i32 / 2);
+        let regions = |block: i32| {
+            let chunk = block >> 4;
+            ((chunk - radius) >> 5)..=((chunk + radius) >> 5)
+        };
+        for rx in regions(x) {
+            for rz in regions(z) {
+                let std::collections::hash_map::Entry::Vacant(slot) = self.regions.entry((rx, rz))
+                else {
+                    continue;
+                };
+                let path = Self::region_path(&self.folder, rx, rz);
+                match std::fs::metadata(&path) {
+                    Ok(info) if info.is_file() && info.len() <= MAX_PRELOAD_BYTES => {
+                        if let Ok(region) = PoiRegion::load(&path) {
+                            slot.insert(region);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        slot.insert(PoiRegion::new());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
@@ -560,8 +596,8 @@ impl PoiStorage {
         if self.empty_at_open {
             return self.regions.entry((rx, rz)).or_default();
         }
-        let path = self.region_path(rx, rz);
         self.regions.entry((rx, rz)).or_insert_with(|| {
+            let path = Self::region_path(&self.folder, rx, rz);
             PoiRegion::load(&path).unwrap_or_else(|e| {
                 if path.exists() {
                     warn!("Failed to load POI region {}: {}", path.display(), e);
@@ -985,7 +1021,7 @@ impl PoiStorage {
         let mut saved = 0;
         for ((rx, rz), region) in &mut self.regions {
             if region.is_dirty() {
-                let path = self.folder.join(format!("r.{rx}.{rz}.mca"));
+                let path = Self::region_path(&self.folder, *rx, *rz);
                 region.save(&path)?;
                 saved += 1;
             }
@@ -1265,6 +1301,26 @@ mod tests {
         assert_eq!(storage.get_type(&new), Some(PoiType::Home));
         assert!(storage.acquire_ticket(&new));
         assert_eq!(storage.total_poi_count(), 4);
+    }
+
+    #[test]
+    fn preload_crosses_spawn_border_and_preserves_tickets() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = BlockPos(Vector3::new(-1, 64, 80));
+        let mut storage = PoiStorage::new(dir.path().to_owned());
+        assert!(storage.add_poi(home, PoiType::Home));
+        assert!(storage.acquire_ticket(&home));
+        storage.save_all()?;
+
+        let mut reopened = PoiStorage::new(dir.path().to_owned());
+        reopened.preload_spawn(32, 80, 2);
+        assert_eq!(reopened.total_poi_count(), 1);
+        assert_eq!(reopened.loaded_region_count(), 2);
+        assert!(!reopened.acquire_ticket(&home));
+        assert!(reopened.release(&home));
+        reopened.preload_spawn(32, 80, 2);
+        assert!(reopened.acquire_ticket(&home));
+        Ok(())
     }
 
     #[test]

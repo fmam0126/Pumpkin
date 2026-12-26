@@ -137,6 +137,8 @@ impl ChunkNoiseFunctionComponent<'_> {
         volume: &DensityVolume,
     ) {
         if let Some((top_component, component_stack)) = component_stack.split_last_mut() {
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            crate::generation::noise::spe::checkpoint();
             top_component.sample_volume(component_stack, buffer, volume);
         }
     }

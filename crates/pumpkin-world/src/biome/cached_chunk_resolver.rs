@@ -14,6 +14,86 @@ const MARGIN: i32 = 1;
 const SIZE: usize = 6;
 const CELLS: usize = 5;
 
+#[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+pub(crate) mod margin {
+    use super::{ChunkData, MARGIN, PoisonError, QUART_PER_SECTION, SIZE};
+
+    const NAMESPACE: &str = "pumpkin:optimization";
+    const KEY: &str = "biome_margin_v1";
+    const COLUMNS: usize = SIZE * SIZE - QUART_PER_SECTION * QUART_PER_SECTION;
+
+    const fn border(x: usize, z: usize) -> bool {
+        x == 0 || z == 0 || x == SIZE - 1 || z == SIZE - 1
+    }
+
+    // Capture the one-quart rim while all nine noise biome palettes are available.
+    // The network thread may see only the center, especially after loading a save.
+    pub fn store(
+        neighbors: &crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood,
+        origin: [i32; 3],
+        height: usize,
+        data: &mut pumpkin_nbt::compound::NbtCompound,
+    ) {
+        use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+
+        if let Some(NbtTag::Compound(cache)) = data.child_tags.get_mut(NAMESPACE) {
+            cache.child_tags.remove(KEY);
+        }
+        if !neighbors.is_complete() || neighbors.single_biome().is_some() {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(COLUMNS * height);
+        for x in 0..SIZE {
+            for z in 0..SIZE {
+                if !border(x, z) {
+                    continue;
+                }
+                for dy in 0..height {
+                    let Some(id) = neighbors.get_biome_id(
+                        origin[0] + x as i32 - MARGIN,
+                        origin[1] + dy as i32,
+                        origin[2] + z as i32 - MARGIN,
+                    ) else {
+                        return;
+                    };
+                    if pumpkin_data::biome::Biome::from_id(id).is_none() {
+                        return;
+                    }
+                    bytes.push(id as i8);
+                }
+            }
+        }
+        if let NbtTag::Compound(cache) = data
+            .child_tags
+            .entry(NAMESPACE.into())
+            .or_insert_with(|| NbtTag::Compound(NbtCompound::default()))
+        {
+            let mut rim = NbtCompound::new();
+            rim.put("origin", NbtTag::IntArray(origin.to_vec()));
+            rim.put("columns", NbtTag::ByteArray(bytes.into_boxed_slice()));
+            cache.put_compound(KEY, rim);
+        }
+    }
+
+    pub(super) fn load(chunk: &ChunkData) -> Option<Box<[i8]>> {
+        let data = chunk
+            .custom_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rim = data.get_compound(NAMESPACE)?.get_compound(KEY)?;
+        if rim.get_int_array("origin")? != [chunk.x << 2, chunk.section.min_y >> 2, chunk.z << 2] {
+            return None;
+        }
+        let bytes = rim.get_byte_array("columns")?;
+        let expected = COLUMNS * chunk.section.count * QUART_PER_SECTION;
+        (bytes.len() == expected
+            && bytes
+                .iter()
+                .all(|&id| pumpkin_data::biome::Biome::from_id(id as u8).is_some()))
+        .then(|| bytes.into())
+    }
+}
+
 pub struct CachedChunkBiomeResolver {
     noise_biomes: Box<[u8]>,
     fiddle: Box<[[f64; 3]]>,
@@ -23,15 +103,86 @@ pub struct CachedChunkBiomeResolver {
     min_quart_z: i32,
 }
 
+#[cfg(any(test, target_vendor = "ps3"))]
+pub(crate) struct PreparedBiomes {
+    seed: i64,
+    grid: Box<[u8]>,
+    packets: Vec<crate::chunk::palette::NetworkSerialization<u8>>,
+}
+
+#[cfg(any(test, target_vendor = "ps3"))]
 impl CachedChunkBiomeResolver {
-    // Vanilla reads the margin from neighbours that are at least at the noise biome status. A
-    // neighbour that isn't loaded here is replaced by the chunk's own edge.
+    fn pack(&self) -> Vec<crate::chunk::palette::NetworkSerialization<u8>> {
+        let count = (self.y_size - 2 * MARGIN as usize) / QUART_PER_SECTION;
+        (0..count)
+            .map(|index| self.fill_section(index).convert_network())
+            .collect()
+    }
+
+    // Disk reads can publish an entire batch in one tick. Expand the biome
+    // palettes on the load worker and retain only their packed representation.
+    pub(crate) fn prepare(
+        chunk: &ChunkData,
+        loaded: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
+        seed: i64,
+    ) {
+        let resolver = Self::new(chunk, loaded, seed);
+        let packets = resolver.pack();
+        *chunk
+            .section
+            .prepared_biomes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(PreparedBiomes {
+            seed,
+            grid: resolver.noise_biomes,
+            packets,
+        });
+    }
+
+    #[must_use]
+    pub fn network_sections(
+        chunk: &ChunkData,
+        loaded: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
+        seed: i64,
+    ) -> Vec<crate::chunk::palette::NetworkSerialization<u8>> {
+        let ready = chunk
+            .section
+            .prepared_biomes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let grid = Self::read_grid(chunk, loaded);
+        // This includes all eight neighbors. A live edit or previously missing
+        // palette invalidates the result even if the same chunk is still loaded.
+        if let Some(ready) = ready
+            && ready.seed == seed
+            && ready.grid == grid
+        {
+            return ready.packets;
+        }
+        Self::from_grid(chunk, grid, seed).pack()
+    }
+}
+
+impl CachedChunkBiomeResolver {
     #[must_use]
     pub fn new(
         chunk: &ChunkData,
         loaded_chunks: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
         biome_zoom_seed: i64,
     ) -> Self {
+        Self::from_grid(
+            chunk,
+            Self::read_grid(chunk, loaded_chunks),
+            biome_zoom_seed,
+        )
+    }
+
+    // Prefer live neighbors, then the generation snapshot, then the center's edge.
+    fn read_grid(
+        chunk: &ChunkData,
+        loaded_chunks: &DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>,
+    ) -> Box<[u8]> {
         let chunk_min_quart_x = chunk.x << 2;
         let chunk_min_quart_z = chunk.z << 2;
         let min_quart_x = chunk_min_quart_x - MARGIN;
@@ -40,8 +191,14 @@ impl CachedChunkBiomeResolver {
         let y_size = chunk.section.count * QUART_PER_SECTION + 2 * MARGIN as usize;
         let len = SIZE * y_size * SIZE;
         let mut noise_biomes = vec![0u8; len].into_boxed_slice();
-        let mut fiddle = vec![[0.0; 3]; len].into_boxed_slice();
         let own_pos = Vector2::new(chunk.x, chunk.z);
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        let margin = margin::load(chunk);
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        let mut columns = margin
+            .as_deref()
+            .unwrap_or_default()
+            .chunks_exact((y_size - 2).max(1));
 
         for x in 0..SIZE {
             for z in 0..SIZE {
@@ -53,6 +210,18 @@ impl CachedChunkBiomeResolver {
                 } else {
                     loaded_chunks.get(&pos).map(|entry| entry.value().clone())
                 };
+                #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+                if pos != own_pos
+                    && let Some(column) = columns.next()
+                    && neighbour.is_none()
+                {
+                    for y in 0..y_size {
+                        let index = Self::index(x, y, z, y_size);
+                        noise_biomes[index] =
+                            column[y.saturating_sub(1).min(column.len() - 1)] as u8;
+                    }
+                    continue;
+                }
                 let (source, source_x, source_z) = neighbour.as_deref().map_or_else(
                     || {
                         (
@@ -83,11 +252,31 @@ impl CachedChunkBiomeResolver {
                                 (source_z & 3) as usize,
                             )
                         });
-                    fiddle[index] = corner_offset(biome_zoom_seed, quart_x, quart_y, quart_z);
                 }
             }
         }
 
+        noise_biomes
+    }
+
+    fn from_grid(chunk: &ChunkData, noise_biomes: Box<[u8]>, seed: i64) -> Self {
+        let min_quart_x = (chunk.x << 2) - MARGIN;
+        let min_quart_y = (chunk.section.min_y >> 2) - MARGIN;
+        let min_quart_z = (chunk.z << 2) - MARGIN;
+        let y_size = chunk.section.count * QUART_PER_SECTION + 2 * MARGIN as usize;
+        let mut fiddle = vec![[0.0; 3]; noise_biomes.len()].into_boxed_slice();
+        for x in 0..SIZE {
+            for z in 0..SIZE {
+                for y in 0..y_size {
+                    fiddle[Self::index(x, y, z, y_size)] = corner_offset(
+                        seed,
+                        min_quart_x + x as i32,
+                        min_quart_y + y as i32,
+                        min_quart_z + z as i32,
+                    );
+                }
+            }
+        }
         Self {
             noise_biomes,
             fiddle,
@@ -217,5 +406,70 @@ impl CachedChunkBiomeResolver {
 
     const fn index(quart_x: usize, quart_y: usize, quart_z: usize, y_size: usize) -> usize {
         (quart_x * SIZE + quart_z) * y_size + quart_y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::palette::BiomePalette;
+    use crate::chunk_system::{Chunk, generation_cache::SurfaceBiomeNeighborhood};
+    use pumpkin_data::biome::Biome;
+
+    #[test]
+    fn saved_biome_edges_match_live_neighbors_after_partial_unload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pos = Vector2::new(-1, 0);
+        let mut snapshot = SurfaceBiomeNeighborhood::new(pos.x, pos.y);
+        let loaded = DashMap::default();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let p = pos.add_raw(dx, dz);
+                let chunk = ChunkData::empty_sync(p.x, p.y);
+                let id = match (dx, dz) {
+                    (0, 0) => Biome::PLAINS.id,
+                    (1, 0) => Biome::DESERT.id,
+                    _ => Biome::FOREST.id,
+                };
+                chunk.section.biome_sections.write().unwrap()[0] = BiomePalette::Homogeneous(id);
+                assert!(snapshot.push_chunk(&Chunk::Level(chunk.clone())));
+                loaded.insert(p, chunk);
+            }
+        }
+        let chunk = loaded.remove(&pos).ok_or("missing center")?.1;
+        let expected = CachedChunkBiomeResolver::new(&chunk, &loaded, 17);
+        let bottom = chunk.section.min_y >> 2;
+        margin::store(
+            &snapshot,
+            [pos.x << 2, bottom, pos.y << 2],
+            chunk.section.count * QUART_PER_SECTION,
+            &mut chunk.custom_data.lock().unwrap(),
+        );
+        let bytes = chunk.internal_to_pump_bytes()?;
+        let saved = ChunkData::internal_from_pump_bytes(&bytes, pos)?;
+        assert!(margin::load(&saved).is_some());
+        margin::store(
+            &SurfaceBiomeNeighborhood::new(pos.x, pos.y),
+            [pos.x << 2, bottom, pos.y << 2],
+            chunk.section.count * QUART_PER_SECTION,
+            &mut chunk.custom_data.lock().unwrap(),
+        );
+        assert!(margin::load(&chunk).is_none());
+        loaded.retain(|p, _| p.x < pos.x);
+        let actual = CachedChunkBiomeResolver::new(&saved, &loaded, 17);
+        assert_eq!(actual.noise_biomes, expected.noise_biomes);
+        CachedChunkBiomeResolver::prepare(&saved, &loaded, 17);
+        let live = ChunkData::empty_sync(pos.x + 1, pos.y);
+        live.section.biome_sections.write().unwrap()[0] =
+            BiomePalette::Homogeneous(Biome::OCEAN.id);
+        loaded.insert(pos.add_raw(1, 0), live);
+        let changed = CachedChunkBiomeResolver::new(&saved, &loaded, 17);
+        assert_eq!(changed.noise_biome(SIZE - 1, 1, 2), Biome::OCEAN.id);
+        let packets = CachedChunkBiomeResolver::network_sections(&saved, &loaded, 17);
+        assert!(
+            matches!(&packets[0].palette, crate::chunk::palette::NetworkPalette::Indirect(p)
+            if p.contains(&Biome::OCEAN.id) && !p.contains(&Biome::DESERT.id))
+        );
+        Ok(())
     }
 }

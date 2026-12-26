@@ -1,4 +1,8 @@
 #![allow(clippy::unreachable)]
+#![cfg_attr(
+    all(target_vendor = "ps3", feature = "ps3-terrain"),
+    feature(portable_simd)
+)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use pumpkin_data::{Block, dimension::Dimension};

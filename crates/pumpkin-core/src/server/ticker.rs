@@ -41,13 +41,22 @@ impl TickSchedule {
 
 pub struct Ticker;
 
+/// Lets the PS3 runtime identify the worker that owns the tick loop.
+#[cfg(target_vendor = "ps3")]
+pub static ON_TICKER_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
 impl Ticker {
     /// Runs the main server tick loop on a dedicated thread.
     pub fn run(server: &Arc<Server>) {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.
         let base = Instant::now();
         #[cfg(target_vendor = "ps3")]
-        pumpkin_util::ps3_metrics::start(base);
+        {
+            if let Some(start) = ON_TICKER_START.get() {
+                start();
+            }
+            pumpkin_util::ps3_metrics::start(base);
+        }
         let mut schedule = TickSchedule::new();
         server.game_test_driver.set_ticker_running(true);
 

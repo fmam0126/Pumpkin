@@ -9,10 +9,10 @@ use tracing::warn;
 
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
+use pumpkin_protocol::MultiVersionJavaPacket;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CUnloadChunk;
 use pumpkin_protocol::ser::NetworkWriteExt;
-use pumpkin_protocol::{ClientPacket, MultiVersionJavaPacket};
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::biome::cached_chunk_resolver::CachedChunkBiomeResolver;
@@ -124,6 +124,44 @@ pub struct PreparedBatch {
     pub epoch_snapshot: u32,
     /// Client protocol, only for batch flow -> chunks are always encoded as `CURRENT_MC_VERSION`.
     pub target_version: JavaMinecraftVersion,
+}
+
+impl PreparedBatch {
+    fn encode(&self, candidate: &PreparedChunk) -> Option<EncodedChunk> {
+        let chunk = &candidate.chunk;
+        let mut chunk_buf = Vec::with_capacity(32 * 1024);
+        chunk_buf
+            .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+            .ok()?;
+        #[cfg(target_vendor = "ps3")]
+        let result = CChunkData::write_with_biomes(
+            chunk,
+            CachedChunkBiomeResolver::network_sections(
+                chunk,
+                &self.loaded_chunks,
+                self.biome_zoom_seed,
+            )
+            .into_iter(),
+            self.has_skylight,
+            &mut chunk_buf,
+            CURRENT_MC_VERSION,
+        );
+        #[cfg(not(target_vendor = "ps3"))]
+        let result = {
+            use pumpkin_protocol::ClientPacket;
+            let biomes =
+                CachedChunkBiomeResolver::new(chunk, &self.loaded_chunks, self.biome_zoom_seed)
+                    .fill_sections();
+            CChunkData::new(chunk, &biomes, self.has_skylight)
+                .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
+        };
+        result.ok()?;
+        Some(EncodedChunk {
+            position: candidate.position,
+            payload: Bytes::from(chunk_buf),
+            chunk_ref: Arc::downgrade(chunk),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -528,32 +566,7 @@ impl ChunkSender {
                     return Some(cached.clone());
                 }
 
-                let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                let biomes = CachedChunkBiomeResolver::new(
-                    chunk,
-                    &batch.loaded_chunks,
-                    batch.biome_zoom_seed,
-                )
-                .fill_sections();
-                if CChunkData::new(chunk, &biomes, batch.has_skylight)
-                    .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
-                    .is_err()
-                {
-                    return None;
-                }
-
-                Some(EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                })
+                batch.encode(candidate)
             })
             .collect();
 
@@ -582,32 +595,7 @@ impl ChunkSender {
                     return Some(cached.value().clone());
                 }
 
-                let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                let biomes = CachedChunkBiomeResolver::new(
-                    chunk,
-                    &batch.loaded_chunks,
-                    batch.biome_zoom_seed,
-                )
-                .fill_sections();
-                if CChunkData::new(chunk, &biomes, batch.has_skylight)
-                    .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
-                    .is_err()
-                {
-                    return None;
-                }
-
-                let encoded = EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
-                };
+                let encoded = batch.encode(candidate)?;
                 cache.insert(pos, encoded.clone());
                 Some(encoded)
             })

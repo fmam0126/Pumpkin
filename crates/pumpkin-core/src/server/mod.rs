@@ -558,6 +558,21 @@ impl Server {
                 block_registry.clone(),
                 Arc::downgrade(&server),
             ));
+            #[cfg(target_vendor = "ps3")]
+            {
+                let world = world.clone();
+                let (x, z) = (level_data.spawn_x, level_data.spawn_z);
+                let distance = server.advanced_config.networking.java.view_distance.get();
+                tokio::task::spawn_blocking(move || {
+                    world
+                        .portal_poi
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .preload_spawn(x, z, distance);
+                })
+                .await
+                .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?;
+            }
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
             world.attach_level_hooks();

@@ -438,6 +438,17 @@ impl SmearedPerlinNoise {
 #[cfg(target_vendor = "ps3")]
 pub mod spe {
     use super::{Layer, NormalNoise, PerlinNoise, SmearedPerlinNoise, wrap};
+    use std::sync::OnceLock;
+
+    /// Join the PPU's common idle window between batches of CPU work.
+    pub static CHECKPOINT: OnceLock<fn()> = OnceLock::new();
+
+    #[inline]
+    pub fn checkpoint() {
+        if let Some(checkpoint) = CHECKPOINT.get() {
+            checkpoint();
+        }
+    }
 
     pub const GRADIENTS: &[[f32; 3]; 16] = &super::GRADIENTS;
 
@@ -573,6 +584,8 @@ impl<N: Noise> Noise for NoiseStack<N> {
         amplitude: f32,
     ) {
         for layer in &self.layers {
+            #[cfg(target_vendor = "ps3")]
+            spe::checkpoint();
             let frequency = layer.frequency;
             layer.noise.add_to_volume(
                 buffer,

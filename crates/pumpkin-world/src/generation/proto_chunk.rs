@@ -911,11 +911,6 @@ impl ProtoChunk {
         y: i16,
         block_state: &BlockState,
     ) {
-        if y < self.flat_ocean_floor_height_map[hm_index]
-            .min(self.flat_motion_blocking_no_leaves_height_map[hm_index])
-        {
-            return;
-        }
         let is_not_air = !block_state.is_air();
         let (is_ocean_floor, is_liquid, is_leaves) = if is_not_air {
             let block = BlockId::from_state_id(block_state.id);
@@ -1281,7 +1276,13 @@ impl ProtoChunk {
         self.flat_block_map[index] = block_state.id;
 
         let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
-        self.update_height_map_column(hm_index, local_x, local_y, local_z, y as i16, block_state);
+        let y = y as i16;
+        // Most descending noise and surface writes are below every tracked top.
+        if y >= self.flat_ocean_floor_height_map[hm_index]
+            .min(self.flat_motion_blocking_no_leaves_height_map[hm_index])
+        {
+            self.update_height_map_column(hm_index, local_x, local_y, local_z, y, block_state);
+        }
     }
 
     #[inline]
@@ -1482,6 +1483,17 @@ impl ProtoChunk {
         surface_biomes: &SurfaceBiomeNeighborhood,
     ) {
         debug_assert_eq!(self.stage, StagedChunkEnum::Noise);
+        #[cfg(any(test, all(target_vendor = "ps3", feature = "ps3-terrain")))]
+        crate::biome::cached_chunk_resolver::margin::store(
+            surface_biomes,
+            [
+                biome_coords::from_chunk(self.x),
+                biome_coords::from_block(i32::from(self.bottom_y())),
+                biome_coords::from_chunk(self.z),
+            ],
+            self.height() as usize >> 2,
+            &mut self.custom_data,
+        );
         let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::for_generator(
             generator,
             std::mem::take(&mut self.surface_height_cache),
@@ -1587,12 +1599,20 @@ impl ProtoChunk {
         let mut place = |sampler: &mut ChunkNoiseGenerator<'_>,
                          planes: Range<usize>,
                          #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
-                         mut decisions: Option<&mut Decisions<'_>>| {
+                         mut decisions: Option<&mut Decisions<'_>>,
+                         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                         air_from: usize| {
+            #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+            let solid = spe::can_skip_solid_sample(sampler);
             for z in planes {
                 let block_z = volume.block_z(z);
                 for x in 0..volume.size_x {
                     let block_x = volume.block_x(x);
-                    for y in (0..volume.size_y).rev() {
+                    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                    let height = spe::column_height(&densities.density, &volume, [x, z], air_from);
+                    #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
+                    let height = volume.size_y;
+                    for y in (0..height).rev() {
                         let block_y = volume.block_y(y);
                         let index = volume.index_unchecked(x, y, z);
                         let pos = Vector3::new(block_x, block_y, block_z);
@@ -1627,6 +1647,8 @@ impl ProtoChunk {
                         #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
                         let block_state = if let Some(band) = decisions.as_deref_mut() {
                             band.select(index, generator.default_block, sample)
+                        } else if solid && densities.density[index] > 0.0 {
+                            generator.default_block
                         } else {
                             sample(None)
                         };
@@ -1815,11 +1837,18 @@ impl ProtoChunk {
             super::surface::rule::PreparedRule::collect(
                 generator.surface_rule,
                 surface_biomes,
+                &context,
                 &mut rules,
             );
             rules
         };
 
+        #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+        let subsurface = (0..i32::from(self.height()))
+            .map(|dy| {
+                super::surface::rule::PreparedRule::below_surface(&rules, i32::from(min_y) + dy)
+            })
+            .collect::<Vec<_>>();
         let mut strip = |chunk: &mut Self,
                          local_x: i32,
                          #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
@@ -1827,6 +1856,8 @@ impl ProtoChunk {
             #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
             let mut matched = true;
             for local_z in 0..16 {
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                spe::checkpoint();
                 let x = start_x + local_x;
                 let z = start_z + local_z;
 
@@ -1930,9 +1961,15 @@ impl ProtoChunk {
                     context.init_vertical(stone_depth_above, stone_depth_below, y, fluid_height);
 
                     #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
-                    let new_state = rules.iter().find_map(|rule| {
-                        rule.apply(chunk, &mut context, surface_height_estimate_sampler)
-                    });
+                    let new_state = if context.below_cached_surface()
+                        && let Some(state) = subsurface[(y - i32::from(min_y)) as usize]
+                    {
+                        Some(state)
+                    } else {
+                        rules.iter().find_map(|rule| {
+                            rule.apply(chunk, &mut context, surface_height_estimate_sampler)
+                        })
+                    };
                     #[cfg(not(all(target_vendor = "ps3", feature = "ps3-terrain")))]
                     let new_state = try_apply_material_rule(
                         generator.surface_rule,

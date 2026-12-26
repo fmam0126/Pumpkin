@@ -106,22 +106,30 @@ doesn't parse every locale on the network thread. When recipe sending is
 enabled, it also serializes the vanilla recipe book once at startup.
 This keeps about 80 KiB of packet data in memory. If custom recipes are
 active, Pumpkin builds the packet from the current list instead.
+Startup also builds the 256 KiB sine table so the first mob to move after
+reloading a world can use it immediately.
 
 When both PPU hardware threads are busy, yielding can pass the CPU
 straight to another busy worker. The PS3 thread layer sleeps for at
-least 0.5 ms on a yield. Workers also check the timebase at thread-local
-lookups and sleep through the remainder of a shared idle window (up to
-1.23 ms every 13.14 ms). This can increase elapsed tick times under
-load. The tick rate, chunk limits and SPE timeouts stay the same.
+least 0.5 ms on a yield. Threads check a shared idle window every time
+they read thread-local storage. A lookup checks the last thread seen in
+that 64 KiB stack region first and verifies its live stack bounds.
+
+The tick thread can sleep for up to 1.23 ms every 13.14 ms. Other
+threads can sleep for up to 1.44 ms, giving the ticker a head start
+when both generation workers are busy. Terrain workers also check the
+window between noise octaves and interpolation columns, during block
+placement and while applying surface rules. These checks stay active
+with PPU fallback. Tick rate and chunk limits stay the same.
 
 The PS3 release uses `opt-level = 2` for `pumpkin-world`, `pumpkin-util`,
-`pumpkin-core` and `pumpkin-protocol`. The other crates keep `z` to limit
-executable size. The desktop profile is unchanged.
+`pumpkin-core`, `pumpkin-protocol` and `pumpkin-ps3`. The other crates keep
+`z` to limit executable size. The desktop profile is unchanged.
 
 ### Optional SPE terrain experiment
 
-**Pumpkin - Terrain 1.10** (`PMGN32608`) uses `/dev_hdd0/data/PUMPKN110`.
-It can coexist with 01.09 (`PMGN32607`, `PUMPKN109`). Use the trusted LAN
+**Pumpkin - Terrain 1.12** (`PMGN32610`) uses `/dev_hdd0/data/PUMPKN112`.
+It can coexist with 01.11 (`PMGN32609`, `PUMPKN111`). Use the trusted LAN
 setup above. The two titles have separate configuration files and worlds.
 
 ```sh
@@ -129,8 +137,8 @@ python ps3/build.py --terrain
 python3 ps3/package.py --terrain
 ```
 
-Open `ps3/dist/terrain-110/EBOOT.ELF` in RPCS3 or install
-`ps3/dist/terrain-110/Pumpkin-Terrain-110.pkg` on custom firmware.
+Open `ps3/dist/terrain-112/EBOOT.ELF` in RPCS3 or install
+`ps3/dist/terrain-112/Pumpkin-Terrain-112.pkg` on custom firmware.
 
 1. Launch without a mode file. Join and walk into new terrain. Look for
    **2 workers** for interpolation, **noise 2** and **blocks 1**. Checked
@@ -138,7 +146,7 @@ Open `ps3/dist/terrain-110/EBOOT.ELF` in RPCS3 or install
    `SPE managed cave worker ready` when the sixth SPE is available. A saved
    area may have no new terrain work.
 2. After a clean verification, quit and let Pumpkin save. Use multiMAN to
-   put the plain text `surface` in `/dev_hdd0/data/PUMPKN110/density-mode.txt`.
+   put the plain text `six` in `/dev_hdd0/data/PUMPKN112/density-mode.txt`.
    Relaunch and explore new chunks. The **noise**, **caves**, **blocks**
    and **surf** rows should show results in use.
 3. If a worker fails, photograph the counters, quit and change the file to
@@ -148,7 +156,7 @@ Open `ps3/dist/terrain-110/EBOOT.ELF` in RPCS3 or install
 | --- | --- |
 | No file or `verify` | Check every timely reply against the PPU and keep the PPU output |
 | `surface` or `all` | Use the five workers for interpolation, limit and cave noise, block decisions and surface work |
-| `six` | Add a managed SPE to `surface` for cave grids |
+| `six` | Add a managed SPE for blended noise, caves, veins and surface samples |
 | `aquifer` | Add nearest-point searches to the block worker in `surface` |
 | `five` | Run the same workload with cave noise on the PPU for comparison |
 | `profile` | Run `surface` with sampled PPU aquifer and block write timings |
@@ -160,46 +168,92 @@ For isolated tests, `1` and `2` enable interpolation alone. `noise` and
 two groups. The older `climate`, `light` and `pack` experiments each require
 their own explicit file value and add only that experiment to `both`.
 
-Start with `surface` after verification. Across six RPCS3 runs per mode
-on seed `1799185496323083368`, the median time to load 49 fresh chunks
-was 5.53 seconds on 01.09, 5.19 on 01.10 with five workers and 5.17
-with six. On a separate 82-step walk, the median longest tick fell
-from 48.55 ms to 27.40 ms with five workers and 25.60 ms with six.
-The sixth worker gave no consistent improvement in chunk delivery.
-
-Test `six` on the PS3 with a fresh copy of the same starting world.
-Check **sixth** for one active worker and growing counts. A value of
-zero after a startup warning means the group is unavailable. Timing
-and worker availability on a physical console can differ from RPCS3.
+Compare `six` with `surface` using fresh copies of the same starting
+world. Check **sixth** for one active worker and growing counts while
+exploring. If the group cannot start, the five raw SPEs can still run.
+Measure on the console as well as in RPCS3. Emulator timings depend on
+the host and the PPU compilation cache.
 
 The PS3 runs the tick loop on its single simulation worker. This avoids
-handing the tick to another thread and waiting for its completion on
-every iteration. Both chunk generation workers keep their original
-priority and concurrency.
+a handoff every tick. With only one worker it also skips partitioning
+entities into parallel groups and uses the existing serial tick path.
+Both chunk generation workers keep their original priority and concurrency.
 
-When one chunk has the strongest ticket, the queue breaks ties between
-equal-priority `Full` tasks by distance to that chunk. Earlier stages and
-ties between equally strong centers keep the existing priorities. Ticket
-levels, simulation and send limits stay the same. As in 1.08, neighboring
-chunks can finish decoration in different orders, so trees and other
-features can vary between fresh worlds with the same seed.
+During a walking path search the PPU can reuse raw block classifications
+and up to 256 floor heights. Each height belongs to one position and water
+movement mode. Missing chunks do not supply cached floors. A section-local
+index speeds up the path type lookup, and each hit still requires the full
+position. The search releases both caches when it finishes. Neighbor checks,
+movement costs and the search limit are unchanged.
+
+With one strongest ticket, equally urgent `Full` tasks favor the nearest
+chunk. When there are no urgent requests, the queue also starts neighboring
+reads and biome jobs ahead of equal-priority structure and noise jobs.
+This lets surface work advance before the entire ring of noise finishes.
+For structure starts, references and noise at the same stage and priority,
+the queue starts with the northwest corner that the first western
+decoration job needs, then works along one edge at a time. Multiple
+strongest tickets keep the original tie order. Ticket levels, simulation
+and send limits stay the same.
+
+Feature jobs that can write to overlapping chunks now follow the queue's
+priority even when the earlier job is still waiting for carvers. Disjoint
+jobs can still run together. A blocked dependency or a refused disk read
+does not hold up unrelated decoration. Compare fresh worlds with the
+same tickets and route. Moving players change which jobs are requested,
+and random ticks can change blocks after generation.
+
+When surface generation has a complete biome neighborhood, Pumpkin saves
+the one-quart border needed to resolve mixed biomes at chunk edges. Live
+neighbors take precedence. The fallback uses the saved border only if
+its coordinates, length and biome IDs are valid. Older chunks without a
+border keep the previous edge behavior when neighbors are absent.
+
+During a reload the load worker can prepare the biome portion of an
+outgoing chunk packet. The sender rechecks the seed and the entire local
+biome grid, including the border, before using that result once. Other
+packet fields still come from the live chunk.
+
+At startup a blocking worker checks up to four point-of-interest regions
+around spawn. It caches missing regions and loads files up to 64 KiB each
+so that the first tick can use the result without waiting for disk I/O.
+Larger regions and failed reads still follow the normal on-demand path.
 
 The PPU shares a 32 KiB height cache within each generator, reuses surface
 noise samples within a column and prepares the outer material rules once
-per chunk. Static jigsaw templates shuffle connector references before
-transforming the matching connectors.
+per chunk. It resolves vertical gradient bounds from the generator settings.
+For a biome condition, a bit mask records which nearby biome samples match.
+If all eight possible corners give the same answer, the rule uses it
+directly. Mixed cells still use the seeded distance calculation. Before
+testing iron and copper at every block, the PPU checks the signed range
+of the vein noise. It drops a rule only if the entire field falls short of
+its threshold, even before the nonpositive correction near the edges.
+For layers below the known surface estimate, the PPU reuses a block only
+if the preceding rules must miss for every column. Random gradients,
+possible veins and mixed biomes still run through the normal rule checks.
+Static jigsaw templates shuffle connector references before transforming
+the matching connectors.
 
 Two SPEs interpolate density slabs. When the next operation is the final
 density squeeze, they clamp and transform the values before returning
 each slab. The PPU applies the same operation to its own slabs. Both
 paths retain the original rounding after each step.
 
-Two more SPEs sample all five Z planes of
-the low and high 16-octave limit fields while the PPU samples the main
-field. The same workers take independent bands from 19 cave noise fields
-and sample half of each surface grid. Each keeps its own permutation
-tables. Scaled samples of the same field reuse the tables and get fresh
-coordinates. A limit table hit skips a 32 KiB transfer. Cave and surface
+On the PPU, the VMX unit compares four density samples at a time for
+minimum, maximum, absolute value and range selection. It keeps the same comparison order
+and inclusive lower and exclusive upper range bounds. Buffers with an
+unaligned start or a partial vector use the original scalar loop.
+
+Two more SPEs sample all five Z planes of the low and high 16-octave
+limit fields. In `six` and `verify`, the managed worker can sample the
+eight-octave main field concurrently or cover a busy limit worker.
+The noise workers also share 19 cave fields, three vein fields and the
+surface grid. They issue the four independent corner lookups together
+and interleave the two X interpolations. Each operation still rounds
+to the same single-precision value before the next arithmetic step.
+Each worker keeps its own permutation tables. Scaled samples
+of the same field reuse the tables and get fresh coordinates.
+A limit table hit skips a 32 KiB transfer. Cave and surface
 jobs fetch coordinates in 512-byte increments. The PPU caches the vertical
 coordinates for matching grid sizes, offsets, scales and smear parameters
 separately for each worker. A two-layer cave grid
@@ -209,7 +263,7 @@ The cave selectors identify which fields the current grid needs. The
 server dispatches independent fields before computing the remaining
 planes. In `six` and `verify`, a one-thread LV2 group supplements the
 five raw SPEs. It signals completion by DMA after sending its results.
-If the group cannot start, the five raw SPEs can still run.
+The managed worker gets first choice of vein and surface jobs.
 
 The fifth raw SPE selects guaranteed solid or air states and scans alternate
 surface strips for stone depths and fluid heights. In `verify` and
@@ -218,15 +272,30 @@ using Pumpkin's original order for ties. It returns the first four indices.
 The PPU checks each index for range and uniqueness before committing a band.
 It checks the order against a scalar sort for the first eligible band and
 for all bands in `verify`. The PPU still coordinates the density graph,
-blends the fields and handles ore, pressure, fluid choice, surface rules
+blends the fields and handles ore selection, pressure, fluid choice, surface rules
 and every world write. Unsupported grids and busy workers use the PPU path.
 
-When a cave grid is split between workers, each available raw SPE gets two
+The first plane still primes the aquifer on the PPU. Once the aquifer
+provides an air cutoff, the placement loop finds the highest positive
+density above it in each column. It skips only the air above that point,
+so floating terrain and lower caves keep their usual placement order.
+Verified bands still compare every decision. With the aquifer as the
+only sampler, positive density selects the default block directly.
+
+When a cave or vein grid is split between workers, up to two SPEs get two
 consecutive Z planes. The PPU computes all unassigned planes first. If an
 SPE is still working, the PPU takes one vertical column at a time from the
 end of that band and checks again after each column. Whole-field jobs and
-limit noise still use plane-sized steps. Only the untouched prefix can use
-the reply.
+blended noise use plane-sized steps. On a surface grid the SPE starts
+with 12 rows, the PPU computes the last four, then checks for a reply
+after each additional row. Only the untouched prefix can use the reply.
+
+For the last noise column or plane, block decisions and surface depths,
+the generation worker can yield up to eight times while waiting for an
+SPE reply. It stops requesting yields after 6 ms. Each yield sleeps for
+at least 0.5 ms, so the scheduler can wake it later. The TTY's **terrain
+retries** line shows cumulative yields and elapsed microseconds. Lighting
+and packet packing still fall back immediately.
 
 A fully late result is discarded. Its buffers stay reserved until the
 matching reply. If a later job finds the reply still missing after
@@ -243,9 +312,11 @@ and checked. The **limit** and **caves** percentages measure how much
 of the limit and cave work sent to the SPEs actually supplied terrain
 values. They exclude work kept on the PPU from the start and read 0%
 during verification. Partial fallback reduces this percentage even when
-**late** stays at zero. The wide display also shows cache hits/uploads.
-The TTY includes individual worker counters. **managed** is a subset of
-**caves** and **squeeze** is a subset of density interpolation.
+**late** stays at zero. The wide display and TTY show cache hits/uploads
+and separate **main** and **veins** rows for the blended main field and
+ore-vein noise. The TTY's **managed** row totals the sixth worker's
+contribution across these jobs and overlaps the task counters.
+**squeeze** is a subset of interpolation.
 
 **SAVE** shows chunk holders, published chunks and holders in the
 unload queue. These snapshots can overlap. Each row also shows how many
@@ -404,8 +475,8 @@ from the ELF with title ID `PMPK32604`.
 The FSELF requires an environment that accepts homebrew executables.
 The original ELF and FSELF were tested in RPCS3 0.0.44-20772 with firmware
 4.93, Vulkan and a 1280×720 display. The LAN package (01.01) hosted a
-Java client on a physical PS3 with custom firmware. The performance display
-still needs a physical PS3 check.
+Java client on a physical PS3 with custom firmware. The Terrain display
+also ran on a physical Slim.
 
 ## How the port works
 

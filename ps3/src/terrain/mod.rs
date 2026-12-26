@@ -13,7 +13,20 @@ use pumpkin_world::generation::noise::spe::{
     SAMPLE_CAVES, SAMPLE_CLIMATE, SAMPLE_NOISE, SAMPLE_SURFACE, SCAN_SURFACE,
 };
 use pumpkin_world::lighting::spe::SCAN_SKY;
-use std::{cell::UnsafeCell, fmt::Write, sync::Mutex, time::Instant};
+use std::{
+    cell::UnsafeCell,
+    fmt::Write,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+const MAX_REPLY_YIELDS: u32 = 8;
+const REPLY_BUDGET: Duration = Duration::from_millis(6);
+static RETRIES: AtomicU32 = AtomicU32::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 const NOISE_WORKERS: usize = 2;
 const NOISE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noise.spu"));
@@ -172,9 +185,12 @@ static TEMP_STATS: Meter = Meter::new("temp", 4);
 static HUMID_STATS: Meter = Meter::new("humidity", 5);
 static LAND_STATS: Meter = Meter::new("land", 6);
 static SKY_STATS: Meter = Meter::new("sky", 7);
-// A separate first-result check per cave field, including after a late upload.
+// Cave and vein fields share one set of indices. The field offset selects
+// a separate verification bit on each worker, including after a late upload.
 static CAVE_STATS: Meter = Meter::new("caves", 13);
-static EXTRA_STATS: Meter = Meter::new("managed", 32);
+static ORE_STATS: Meter = Meter::new("veins", 13);
+static MAIN_STATS: Meter = Meter::new("main", 62);
+static EXTRA_STATS: Meter = Meter::new("managed", 63);
 static PACK_STATS: [Meter; 5] = [
     Meter::new("pack4", 8),
     Meter::new("pack5", 9),
@@ -190,16 +206,9 @@ pub fn write_status(text: &mut String, sample: &Sample) {
     let surface = *SURFACE_STATS.totals.lock();
     let depth = *DEPTH_STATS.totals.lock();
     let climate = [&TEMP_STATS, &HUMID_STATS, &LAND_STATS].map(|m| *m.totals.lock());
-    let mut caves = *CAVE_STATS.totals.lock();
+    let caves = *CAVE_STATS.totals.lock();
     let extra = *EXTRA_STATS.totals.lock();
     let show_sixth = extra.active != 0 || extra.failed != 0;
-    caves.used += extra.used;
-    caves.checked += extra.checked;
-    caves.sent += extra.sent;
-    caves.late += extra.late;
-    caves.failed += extra.failed;
-    caves.hits += extra.hits;
-    caves.uploads += extra.uploads;
     let _ = writeln!(
         text,
         "SPE  surf {}/{} depth {}/{} | {} late {} fail",
@@ -289,6 +298,8 @@ pub fn write_status(text: &mut String, sample: &Sample) {
         io.staged,
         io.save.elapsed.as_secs_f64() * 1000.0,
     );
+    MAIN_STATS.write(text);
+    ORE_STATS.write(text);
     let (used, checked) = crate::spe::squeeze_counts();
     let _ = writeln!(
         text,
@@ -320,6 +331,9 @@ pub fn write_status(text: &mut String, sample: &Sample) {
         );
     }
     EXTRA_STATS.write_totals(text, extra);
+    let retries = RETRIES.load(Relaxed);
+    let wait_us = WAIT_US.load(Relaxed);
+    let _ = writeln!(text, "SPE  terrain retries {retries} | {wait_us} us total");
     SURFACE_STATS.write(text);
     DEPTH_STATS.write(text);
     TEMP_STATS.write(text);
@@ -406,8 +420,17 @@ impl<T, const N: usize> Worker<T, N> {
     fn disable(&mut self, reason: &str) {
         self.active = false;
         self.primary.totals.lock().active -= 1;
-        self.meter.totals.lock().failed += 1;
+        self.record(|totals| totals.failed += 1);
         tracing::warn!("SPE {} disabled ({reason})", self.meter.name);
+    }
+
+    // The managed worker can switch fields. Count its contribution separately
+    // without attributing every result to caves.
+    fn record(&self, update: impl Fn(&mut Totals)) {
+        update(&mut self.meter.totals.lock());
+        if self.primary.bit == EXTRA_STATS.bit && self.meter.bit != EXTRA_STATS.bit {
+            update(&mut EXTRA_STATS.totals.lock());
+        }
     }
 
     fn poll(&mut self) -> bool {
@@ -488,12 +511,31 @@ impl<T, const N: usize> Worker<T, N> {
         false
     }
 
+    // Only generation jobs can yield here. Palette packing on the tick
+    // thread still falls back immediately. A late DMA keeps its original token.
+    fn finish_generation(&mut self, apply: impl FnOnce(&[u32; N], bool) -> Option<usize>) -> bool {
+        if !self.poll() && self.active {
+            let start = Instant::now();
+            let mut retries = 0;
+            while retries < MAX_REPLY_YIELDS && start.elapsed() < REPLY_BUDGET {
+                std::thread::yield_now();
+                retries += 1;
+                if self.poll() || !self.active {
+                    break;
+                }
+            }
+            RETRIES.fetch_add(retries, Relaxed);
+            WAIT_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        }
+        self.finish(apply)
+    }
+
     // False means the caller must compute this band. On a mismatch the
     // checking callback has already computed and retained the PPU values.
     fn finish(&mut self, apply: impl FnOnce(&[u32; N], bool) -> Option<usize>) -> bool {
         if !self.poll() {
             if self.active {
-                self.meter.totals.lock().late += 1;
+                self.record(|totals| totals.late += 1);
             }
             return false;
         }
@@ -509,9 +551,9 @@ impl<T, const N: usize> Worker<T, N> {
             if n > 0 {
                 self.checked |= self.check_bit;
             }
-            self.meter.totals.lock().checked += n as u64;
+            self.record(|totals| totals.checked += n as u64);
         } else {
-            self.meter.totals.lock().used += n as u64;
+            self.record(|totals| totals.used += n as u64);
         }
         true
     }

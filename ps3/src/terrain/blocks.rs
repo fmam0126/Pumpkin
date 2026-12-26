@@ -128,6 +128,7 @@ pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
     }
     let len = COLUMNS * height;
     for first in (1..WIDTH).step_by(GROUP) {
+        crate::platform::checkpoint();
         let end = first + GROUP;
         let start = first + 1;
         let offset = start * WIDTH * height;
@@ -177,7 +178,7 @@ pub(super) fn place(job: &BlockJob<'_>, fill: &mut Place<'_>) {
             continue;
         }
         fill(first..start, None);
-        if !worker.finish(|out, check| fill(start..end, Some((&out[..len], check)))) {
+        if !worker.finish_generation(|out, check| fill(start..end, Some((&out[..len], check)))) {
             drop(worker);
             fill(start..end, None);
         }
@@ -241,6 +242,7 @@ pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
     const _: () = assert!(FIELD_BITS as u32 == DEPTH_BITS && WIDTH.is_multiple_of(2));
     let height = usize::from(chunk.height());
     for x in (0..WIDTH as i32).step_by(2) {
+        crate::platform::checkpoint();
         let job = WORKER.try_lock().ok().and_then(|mut worker| {
             ((ROW_UNIT..=MAX_HEIGHT).contains(&height)
                 && height.is_multiple_of(ROW_UNIT)
@@ -277,7 +279,7 @@ pub(super) fn scan(chunk: &mut ProtoChunk, visit: &mut VisitStrip<'_>) {
         let sent = worker.submit_as(SCAN | (height / ROW_UNIT) as u8, &DEPTH_STATS);
         visit(chunk, x, None);
         if !sent
-            || !worker.finish(|out, check| {
+            || !worker.finish_generation(|out, check| {
                 let words = &out[..len];
                 if !check
                     && words.iter().any(|&word| {

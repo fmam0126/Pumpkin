@@ -2,6 +2,7 @@
 
 use super::light;
 use super::util::write_compound_nbt;
+use crate::block::entities::mob_spawner;
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
 use pumpkin_protocol::ClientPacket;
 use pumpkin_protocol::codec::var_int::VarInt;
@@ -48,10 +49,27 @@ impl<'a> CChunkData<'a> {
 impl ClientPacket for CChunkData<'_> {
     fn write_packet_data(
         &self,
-        mut write: impl Write,
+        write: impl Write,
         version: &JavaMinecraftVersion,
     ) -> Result<(), WritingError> {
-        let chunk = self.chunk;
+        Self::write_with_biomes(
+            self.chunk,
+            self.biomes.iter().map(SectionBiomePalette::convert_network),
+            self.has_skylight,
+            write,
+            *version,
+        )
+    }
+}
+
+impl CChunkData<'_> {
+    pub(in crate::net) fn write_with_biomes(
+        chunk: &ChunkData,
+        mut biomes: impl Iterator<Item = NetworkSerialization<u8>>,
+        has_skylight: bool,
+        mut write: impl Write,
+        version: JavaMinecraftVersion,
+    ) -> Result<(), WritingError> {
         write.write_i32_be(chunk.x)?;
         write.write_i32_be(chunk.z)?;
 
@@ -86,10 +104,10 @@ impl ClientPacket for CChunkData<'_> {
                 sections_buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
                 write_palette(&mut sections_buf, block_palette.convert_network())?;
 
-                let biomes = self.biomes.get(section_index).ok_or_else(|| {
+                let biome = biomes.next().ok_or_else(|| {
                     WritingError::Message(format!("no upscaled biomes for section {section_index}"))
                 })?;
-                write_palette(&mut sections_buf, biomes.convert_network())?;
+                write_palette(&mut sections_buf, biome)?;
             }
         }
         write.write_var_int(&sections_buf.len().try_into().map_err(|_| {
@@ -123,6 +141,9 @@ impl ClientPacket for CChunkData<'_> {
                 write.write_var_int(&VarInt(id as i32))?;
 
                 let mut client_nbt = nbt.clone();
+                if nbt.get_string("id") == Some(mob_spawner::MobSpawnerBlockEntity::ID) {
+                    mob_spawner::prepare_update_tag(&mut client_nbt);
+                }
                 for key in [
                     "id",
                     "x",
@@ -135,12 +156,12 @@ impl ClientPacket for CChunkData<'_> {
                 ] {
                     client_nbt.child_tags.remove(key);
                 }
-                write_compound_nbt(&mut write, &client_nbt, *version)?;
+                write_compound_nbt(&mut write, &client_nbt, version)?;
             }
         }
 
         // Same masks as LIGHT_UPDATE, see `light::sky_light_masks`.
-        light::write_chunk_light(chunk, self.has_skylight, &mut write, *version)
+        light::write_chunk_light(chunk, has_skylight, &mut write, version)
     }
 }
 

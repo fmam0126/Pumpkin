@@ -87,6 +87,25 @@ pub struct VeinContext<'a> {
 }
 
 impl VeinContext<'_> {
+    const MIN_VEININESS: f32 = 0.4;
+
+    // The edge correction is non-positive. If no sample can reach the
+    // threshold, this ore rule cannot request a ridge or a random number.
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    fn may_contain_ore(&self, iron: bool) -> bool {
+        use core::simd::{Simd, cmp::SimdPartialOrd};
+        let ([], groups, []) = self.vein_toggle.as_simd::<4>() else {
+            return true;
+        };
+        if iron {
+            let maximum = Simd::splat(-Self::MIN_VEININESS);
+            groups.iter().any(|&v| !v.simd_gt(maximum).all())
+        } else {
+            let minimum = Simd::splat(Self::MIN_VEININESS);
+            groups.iter().any(|&v| !v.simd_lt(minimum).all())
+        }
+    }
+
     pub fn get_density(&mut self, is_iron: bool, x: i32, y: i32, z: i32) -> f32 {
         let Some(index) = self.volume.index_of_block(x, y, z) else {
             return -1.0;
@@ -98,14 +117,14 @@ impl VeinContext<'_> {
             }
             let closest_to_bound = (-8 - y).min(y - -60) as f32;
             let edge_roundoff = (closest_to_bound.clamp(0.0, 20.0) * 0.01) - 0.2;
-            -toggle - 0.4 + edge_roundoff
+            -toggle - Self::MIN_VEININESS + edge_roundoff
         } else {
             if !(0..50).contains(&y) {
                 return -1.0;
             }
             let closest_to_bound = (50 - y).min(y) as f32;
             let edge_roundoff = (closest_to_bound.clamp(0.0, 20.0) * 0.01) - 0.2;
-            toggle - 0.4 + edge_roundoff
+            toggle - Self::MIN_VEININESS + edge_roundoff
         };
         if input < 0.0 {
             return -1.0;
@@ -182,6 +201,7 @@ impl<'a> MaterialRuleContext<'a> {
         }
     }
 
+    #[cfg_attr(all(target_vendor = "ps3", feature = "ps3-terrain"), inline)]
     pub fn try_apply_ore_vein(
         &mut self,
         rule: &pumpkin_data::material_rule::OreVeinMaterialRule,
@@ -234,6 +254,13 @@ impl<'a> MaterialRuleContext<'a> {
                 .next_f64()
         };
         (f64::from(noise) * 2.75 + 3.0 + rand_val * 0.25) as i32
+    }
+
+    #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+    #[inline]
+    pub(crate) const fn below_cached_surface(&self) -> bool {
+        self.last_est_heiht_unique_horizontal_pos_value == self.unique_horizontal_pos_value
+            && self.block_pos_y < self.surface_min_y
     }
 
     pub fn init_horizontal(&mut self, x: i32, z: i32) {
@@ -411,6 +438,7 @@ pub fn test_not_material(
 pub struct SurfaceMaterialCondition;
 
 impl SurfaceMaterialCondition {
+    #[inline]
     pub fn test(
         context: &mut MaterialRuleContext,
         surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
@@ -419,6 +447,7 @@ impl SurfaceMaterialCondition {
     }
 }
 
+#[cfg_attr(all(target_vendor = "ps3", feature = "ps3-terrain"), inline)]
 pub fn estimate_surface_height(
     context: &mut MaterialRuleContext,
     surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
@@ -566,6 +595,13 @@ pub fn test_vertical_gradient(
     condition: &VerticalGradientMaterialCondition,
     context: &MaterialRuleContext,
 ) -> bool {
+    test_gradient_at(condition, context, gradient_bounds(condition, context))
+}
+
+const fn gradient_bounds(
+    condition: &VerticalGradientMaterialCondition,
+    context: &MaterialRuleContext,
+) -> (i32, i32) {
     let true_at = condition
         .true_at_and_below
         .get_y(context.min_y as i16, context.height);
@@ -573,6 +609,15 @@ pub fn test_vertical_gradient(
         .false_at_and_above
         .get_y(context.min_y as i16, context.height);
 
+    (true_at, false_at)
+}
+
+#[inline]
+fn test_gradient_at(
+    condition: &VerticalGradientMaterialCondition,
+    context: &MaterialRuleContext,
+    (true_at, false_at): (i32, i32),
+) -> bool {
     let block_y = context.block_pos_y;
     if block_y <= true_at {
         return true;

@@ -56,3 +56,6 @@ opt-level = 2
 
 [profile.release.package.pumpkin-core]
 opt-level = 2
+
+[profile.release.package.pumpkin-ps3]
+opt-level = 2

@@ -617,6 +617,8 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            #[cfg(any(test, target_vendor = "ps3"))]
+            prepared_biomes: std::sync::Mutex::default(),
             min_y,
         };
 
@@ -1319,6 +1321,8 @@ impl ChunkData {
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
             biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            #[cfg(any(test, target_vendor = "ps3"))]
+            prepared_biomes: std::sync::Mutex::default(),
             min_y,
         };
         let light_engine = ChunkLight {

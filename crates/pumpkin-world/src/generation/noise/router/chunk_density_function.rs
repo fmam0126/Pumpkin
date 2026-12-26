@@ -286,6 +286,8 @@ impl Interpolated {
         for cell_z in cells_z {
             let next_z = (cell_z + 1).min(cell_volume.size_z - 1);
             for cell_x in 0..cell_count_x {
+                #[cfg(all(target_vendor = "ps3", feature = "ps3-terrain"))]
+                pumpkin_util::noise::perlin::spe::checkpoint();
                 let next_x = (cell_x + 1).min(cell_volume.size_x - 1);
                 for cell_y in 0..cell_count_y {
                     let next_y = (cell_y + 1).min(cell_volume.size_y - 1);
